@@ -22,6 +22,8 @@ try_emulate_armv8_deprecated(struct pt_regs *regs, u32 insn)
 }
 #endif /* CONFIG_ARMV8_DEPRECATED */
 
+bool try_emulate_lse_atomic(struct pt_regs *regs, u32 insn);
+
 void force_signal_inject(int signal, int code, unsigned long address, unsigned long err);
 void arm64_notify_segfault(unsigned long addr);
 void arm64_force_sig_fault(int signo, int code, unsigned long far, const char *str);
