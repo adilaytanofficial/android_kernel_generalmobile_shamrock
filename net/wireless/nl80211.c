@@ -10741,47 +10741,61 @@ nl80211_check_scan_flags(struct wiphy *wiphy, struct wireless_dev *wdev,
 
 	*flags = nla_get_u32(attrs[NL80211_ATTR_SCAN_FLAGS]);
 
-	if (((*flags & NL80211_SCAN_FLAG_LOW_PRIORITY) &&
-	     !(wiphy->features & NL80211_FEATURE_LOW_PRIORITY_SCAN)) ||
-	    !nl80211_check_scan_feat(wiphy, *flags,
-				     NL80211_SCAN_FLAG_LOW_SPAN,
-				     NL80211_EXT_FEATURE_LOW_SPAN_SCAN) ||
-	    !nl80211_check_scan_feat(wiphy, *flags,
-				     NL80211_SCAN_FLAG_LOW_POWER,
-				     NL80211_EXT_FEATURE_LOW_POWER_SCAN) ||
-	    !nl80211_check_scan_feat(wiphy, *flags,
-				     NL80211_SCAN_FLAG_HIGH_ACCURACY,
-				     NL80211_EXT_FEATURE_HIGH_ACCURACY_SCAN) ||
-	    !nl80211_check_scan_feat(wiphy, *flags,
-				     NL80211_SCAN_FLAG_FILS_MAX_CHANNEL_TIME,
-				     NL80211_EXT_FEATURE_FILS_MAX_CHANNEL_TIME) ||
-	    !nl80211_check_scan_feat(wiphy, *flags,
-				     NL80211_SCAN_FLAG_ACCEPT_BCAST_PROBE_RESP,
-				     NL80211_EXT_FEATURE_ACCEPT_BCAST_PROBE_RESP) ||
-	    !nl80211_check_scan_feat(wiphy, *flags,
-				     NL80211_SCAN_FLAG_OCE_PROBE_REQ_DEFERRAL_SUPPRESSION,
-				     NL80211_EXT_FEATURE_OCE_PROBE_REQ_DEFERRAL_SUPPRESSION) ||
-	    !nl80211_check_scan_feat(wiphy, *flags,
-				     NL80211_SCAN_FLAG_OCE_PROBE_REQ_HIGH_TX_RATE,
-				     NL80211_EXT_FEATURE_OCE_PROBE_REQ_HIGH_TX_RATE) ||
-	    !nl80211_check_scan_feat(wiphy, *flags,
-				     NL80211_SCAN_FLAG_RANDOM_SN,
-				     NL80211_EXT_FEATURE_SCAN_RANDOM_SN) ||
-	    !nl80211_check_scan_feat(wiphy, *flags,
-				     NL80211_SCAN_FLAG_MIN_PREQ_CONTENT,
-				     NL80211_EXT_FEATURE_SCAN_MIN_PREQ_CONTENT))
+	if ((*flags & NL80211_SCAN_FLAG_LOW_PRIORITY) &&
+	    !(wiphy->features & NL80211_FEATURE_LOW_PRIORITY_SCAN))
 		return -EOPNOTSUPP;
+
+	/* Silently mask off optional OCE / advanced scan flags that legacy
+	 * drivers (e.g. wcn36xx) do not advertise in their ext_features bitmap.
+	 * Without this, Android wificond sends these flags unconditionally and
+	 * nl80211 rejects every scan with EOPNOTSUPP on older hardware.
+	 */
+#define __clear_unsupported_scan_feat(wiphy, flags, flag, ext_feat)	\
+	do {								\
+		if (!nl80211_check_scan_feat(wiphy, *(flags), flag, ext_feat)) \
+			*(flags) &= ~(flag);				\
+	} while (0)
+
+	__clear_unsupported_scan_feat(wiphy, flags,
+				      NL80211_SCAN_FLAG_LOW_SPAN,
+				      NL80211_EXT_FEATURE_LOW_SPAN_SCAN);
+	__clear_unsupported_scan_feat(wiphy, flags,
+				      NL80211_SCAN_FLAG_LOW_POWER,
+				      NL80211_EXT_FEATURE_LOW_POWER_SCAN);
+	__clear_unsupported_scan_feat(wiphy, flags,
+				      NL80211_SCAN_FLAG_HIGH_ACCURACY,
+				      NL80211_EXT_FEATURE_HIGH_ACCURACY_SCAN);
+	__clear_unsupported_scan_feat(wiphy, flags,
+				      NL80211_SCAN_FLAG_FILS_MAX_CHANNEL_TIME,
+				      NL80211_EXT_FEATURE_FILS_MAX_CHANNEL_TIME);
+	__clear_unsupported_scan_feat(wiphy, flags,
+				      NL80211_SCAN_FLAG_ACCEPT_BCAST_PROBE_RESP,
+				      NL80211_EXT_FEATURE_ACCEPT_BCAST_PROBE_RESP);
+	__clear_unsupported_scan_feat(wiphy, flags,
+				      NL80211_SCAN_FLAG_OCE_PROBE_REQ_DEFERRAL_SUPPRESSION,
+				      NL80211_EXT_FEATURE_OCE_PROBE_REQ_DEFERRAL_SUPPRESSION);
+	__clear_unsupported_scan_feat(wiphy, flags,
+				      NL80211_SCAN_FLAG_OCE_PROBE_REQ_HIGH_TX_RATE,
+				      NL80211_EXT_FEATURE_OCE_PROBE_REQ_HIGH_TX_RATE);
+	__clear_unsupported_scan_feat(wiphy, flags,
+				      NL80211_SCAN_FLAG_RANDOM_SN,
+				      NL80211_EXT_FEATURE_SCAN_RANDOM_SN);
+	__clear_unsupported_scan_feat(wiphy, flags,
+				      NL80211_SCAN_FLAG_MIN_PREQ_CONTENT,
+				      NL80211_EXT_FEATURE_SCAN_MIN_PREQ_CONTENT);
+#undef __clear_unsupported_scan_feat
 
 	if (*flags & NL80211_SCAN_FLAG_RANDOM_ADDR) {
 		int err;
 
 		if (!(wiphy->features & randomness_flag) ||
-		    (wdev && wdev->connected))
-			return -EOPNOTSUPP;
-
-		err = nl80211_parse_random_mac(attrs, mac_addr, mac_addr_mask);
-		if (err)
-			return err;
+		    (wdev && wdev->connected)) {
+			*flags &= ~NL80211_SCAN_FLAG_RANDOM_ADDR;
+		} else {
+			err = nl80211_parse_random_mac(attrs, mac_addr, mac_addr_mask);
+			if (err)
+				return err;
+		}
 	}
 
 	return 0;
@@ -10893,10 +10907,8 @@ static int nl80211_trigger_scan(struct sk_buff *skb, struct genl_info *info)
 				freq = MHZ_TO_KHZ(freq);
 
 			chan = ieee80211_get_channel_khz(wiphy, freq);
-			if (!chan) {
-				err = -EINVAL;
-				goto out_free;
-			}
+			if (!chan)
+				continue;
 
 			/* Ignore disabled / no primary channels */
 			if (chan->flags & IEEE80211_CHAN_DISABLED ||
