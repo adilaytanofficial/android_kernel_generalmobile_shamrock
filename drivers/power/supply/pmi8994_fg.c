@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2020, The Linux Foundation. All rights reserved. */
 
+#include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
@@ -13,6 +14,7 @@
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/seq_file.h>
 #include <linux/types.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -86,6 +88,8 @@ struct pmi8994_fg_chip {
 	bool no_delayed_release;
 	struct workqueue_struct *sram_wq;
 	struct delayed_work sram_release_access_work;
+
+	struct dentry *debugfs;
 };
 
 /************************
@@ -921,10 +925,64 @@ static const struct pmi8994_fg_data pmi8996_data = {
 	.sram_regs = &sram_regs_rev3,
 };
 
+/*
+ * Read-only diagnostics (debugfs "pmi8994_fg_state"): raw monotonic SOC, the
+ * profile integrity bit and the SRAM window that holds the battery profile and
+ * the fuel gauge settings.  Mainline never writes the battery profile, so a
+ * unit whose PMIC lost power (battery fully discharged) comes back with the
+ * OTP defaults and a SOC that can be wrong or stuck.  This shows whether the
+ * stock profile (l9300_3100mah, first 16 bytes from a healthy unit) is still
+ * loaded.  Changes no state.
+ */
+#define FG_DBG_SRAM_START	0x400
+#define FG_DBG_SRAM_END		0x560
+#define FG_PROFILE_INTEGRITY	0x53c
+#define FG_PROFILE_SIG		0x4c0
+
+static const u8 fg_stock_profile_sig[16] = {
+	0xd5, 0x83, 0x2e, 0x7c, 0x5e, 0x80, 0x83, 0x75,
+	0x62, 0x83, 0xac, 0x6e, 0xd9, 0x88, 0x22, 0x94,
+};
+
+static int pmi8994_fg_state_show(struct seq_file *s, void *unused)
+{
+	struct pmi8994_fg_chip *chip = s->private;
+	u8 sram[FG_DBG_SRAM_END - FG_DBG_SRAM_START];
+	u8 soc[2];
+	int ret, i;
+
+	guard(mutex)(&chip->lock);
+
+	ret = pmi8994_fg_read(chip, soc, BATT_MONOTONIC_SOC, 2);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < sizeof(sram); i += 4) {
+		ret = pmi8994_fg_sram_read(chip, &sram[i], FG_DBG_SRAM_START + i, 4, 0);
+		if (ret)
+			return ret;
+	}
+
+	seq_printf(s, "monotonic_soc_raw: 0x%02x 0x%02x\n", soc[0], soc[1]);
+	seq_printf(s, "profile_integrity_bit0: %d\n",
+		   sram[FG_PROFILE_INTEGRITY - FG_DBG_SRAM_START] & BIT(0));
+	seq_printf(s, "profile_matches_stock_l9300: %s\n",
+		   memcmp(&sram[FG_PROFILE_SIG - FG_DBG_SRAM_START],
+			  fg_stock_profile_sig, sizeof(fg_stock_profile_sig)) ?
+		   "no" : "yes");
+	seq_printf(s, "sram 0x%x..0x%x:\n", FG_DBG_SRAM_START, FG_DBG_SRAM_END - 1);
+	for (i = 0; i < sizeof(sram); i += 16)
+		seq_printf(s, "%03x: %16ph\n", FG_DBG_SRAM_START + i, &sram[i]);
+
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(pmi8994_fg_state);
+
 static void pmi8994_fg_cleanup(void *data)
 {
 	struct pmi8994_fg_chip *chip = data;
 
+	debugfs_remove(chip->debugfs);
 	disable_delayed_work_sync(&chip->sram_release_access_work);
 	disable_delayed_work_sync(&chip->status_changed_work);
 	destroy_workqueue(chip->sram_wq);
@@ -1134,6 +1192,9 @@ static int pmi8994_fg_probe(struct platform_device *pdev)
 		if (ret)
 			return ret;
 	}
+
+	chip->debugfs = debugfs_create_file("pmi8994_fg_state", 0444, NULL, chip,
+					    &pmi8994_fg_state_fops);
 
 	return 0;
 }
