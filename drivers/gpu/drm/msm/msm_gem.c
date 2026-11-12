@@ -49,6 +49,33 @@ static int msm_gem_open(struct drm_gem_object *obj, struct drm_file *file)
 static void put_iova_spaces(struct drm_gem_object *obj, struct drm_gpuvm *vm,
 			    bool close, const char *reason);
 
+/*
+ * The legacy (kernel managed) VMAs in the GPU's shared VM (a3xx/a4xx have no
+ * per-process pagetables) hold a hard reference to the BO through their vm_bo,
+ * and are only torn down from msm_gem_close() when the last handle goes away.
+ * If that last handle belongs to a context that never created a VM (e.g. the
+ * gralloc allocator or the HWC, which never submit GPU work), the early return
+ * in msm_gem_close() would leave the VMA mapped and the BO would never be
+ * freed.  Drop the GPU VM's VMAs for that case.  The KMS VM is handled by
+ * msm_gem_vma_put() and is deliberately left alone.
+ */
+static void msm_gem_close_gpu_vm(struct drm_gem_object *obj)
+{
+	struct msm_drm_private *priv = obj->dev->dev_private;
+	struct drm_gpuvm *vm = priv->gpu ? priv->gpu->vm : NULL;
+	struct drm_exec exec;
+
+	if (!vm)
+		return;
+
+	dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP, false,
+			      MAX_SCHEDULE_TIMEOUT);
+
+	msm_gem_lock_vm_and_obj(&exec, obj, vm);
+	put_iova_spaces(obj, vm, true, "close_last");
+	drm_exec_fini(&exec);     /* drop locks */
+}
+
 static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 {
 	struct msm_context *ctx = file->driver_priv;
@@ -60,12 +87,17 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 	refcount = atomic_dec_return(&to_msm_bo(obj)->handle_count);
 
 	/*
-	 * If VM isn't created yet, nothing to cleanup.  And in fact calling
-	 * put_iova_spaces() with vm=NULL would be bad, in that it will tear-
-	 * down the mappings of shared buffers in other contexts.
+	 * If VM isn't created yet, nothing to cleanup for this context.  And
+	 * in fact calling put_iova_spaces() with vm=NULL would be bad, in that
+	 * it will tear-down the mappings of shared buffers in other contexts.
+	 * But if this was the last handle, other contexts' VMAs in the shared
+	 * GPU VM must not outlive it, see msm_gem_close_gpu_vm().
 	 */
-	if (!ctx->vm)
+	if (!ctx->vm) {
+		if (refcount == 0)
+			msm_gem_close_gpu_vm(obj);
 		return;
+	}
 
 	/*
 	 * VM_BIND does not depend on implicit teardown of VMAs on handle
