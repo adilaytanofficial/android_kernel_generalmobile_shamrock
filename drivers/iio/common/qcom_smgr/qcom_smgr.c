@@ -530,7 +530,7 @@ static int qcom_smgr_probe(struct qrtr_device *qdev)
 	if (ret < 0) {
 		dev_err(smgr->dev, "Failed to get available sensors: %pe\n",
 			ERR_PTR(ret));
-		return ret;
+		goto err_release;
 	}
 	smgr->sensor_count = ret;
 
@@ -542,7 +542,7 @@ static int qcom_smgr_probe(struct qrtr_device *qdev)
 			dev_err(smgr->dev,
 				"Failed to get sensors from ID 0x%02x: %pe\n",
 				smgr->sensors[i].id, ERR_PTR(ret));
-			return ret;
+			goto err_release;
 		}
 
 		for (j = 0; j < smgr->sensors[i].data_type_count; j++) {
@@ -560,6 +560,15 @@ static int qcom_smgr_probe(struct qrtr_device *qdev)
 	}
 
 	return 0;
+
+err_release:
+	/*
+	 * The QMI socket outlives a failed probe otherwise: a late response from
+	 * the DSP (e.g. once the sensor registry shows up) then queues work on the
+	 * devm-freed handle and oopses in qmi_data_ready().
+	 */
+	qmi_handle_release(&smgr->sns_smgr_hdl);
+	return ret;
 }
 
 static void qcom_smgr_remove(struct qrtr_device *qdev)
