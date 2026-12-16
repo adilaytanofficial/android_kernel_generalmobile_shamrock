@@ -5,6 +5,7 @@
  */
 #include <linux/cleanup.h>
 #include <linux/firmware.h>
+#include <linux/unaligned.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/io.h>
@@ -219,6 +220,17 @@ static int wcnss_download_nv(struct wcnss_ctrl *wcnss, bool *expect_cbc)
 
 	data = fw->data;
 	left = fw->size;
+
+	/*
+	 * Like the downstream wcnss_wlan driver (nv->data + 4): the file starts
+	 * with a 32-bit validity bitmap that is not part of the NV blob the
+	 * firmware parses (V3 NV starts with the 0xCAFEBABE magic after it).
+	 */
+	if (left > 8 && get_unaligned_le32(data + 4) == 0xcafebabe) {
+		data += 4;
+		left -= 4;
+		dev_info(dev, "skipping NV validity bitmap\n");
+	}
 
 	req = kzalloc_flex(*req, fragment, NV_FRAGMENT_SIZE);
 	if (!req)
