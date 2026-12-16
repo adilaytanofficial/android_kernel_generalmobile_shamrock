@@ -692,6 +692,10 @@
 		pm8950_l9: l9 {
 			regulator-min-microvolt = <3000000>;
 			regulator-max-microvolt = <3300000>;
+			/* Wi-Fi iris (PA / RFA): without this the 515 mA load request of
+			 * qcom_wcnss_iris is ignored, RPM keeps the LDO in low-power mode
+			 * and large TX frames are garbled (1400 B ping ~93 % loss) */
+			regulator-allow-set-load;
 		};
 
 		pm8950_l10: l10 {
@@ -743,6 +747,10 @@
 		pm8950_l19: l19 {
 			regulator-min-microvolt = <1225000>;
 			regulator-max-microvolt = <1350000>;
+			/* Wi-Fi iris (PA / RFA): without this the 515 mA load request of
+			 * qcom_wcnss_iris is ignored, RPM keeps the LDO in low-power mode
+			 * and large TX frames are garbled (1400 B ping ~93 % loss) */
+			regulator-allow-set-load;
 		};
 
 		pm8950_l22: l22 {
