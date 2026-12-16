@@ -1214,8 +1214,18 @@ int q6afe_set_lpass_clock(struct device *dev, int clk_id, int attri,
 			return -EINVAL;
 
 		port = q6afe_find_port(afe, PRIMARY_MI2S_RX);
-		if (!port)
-			return -ENODEV;
+		if (!port) {
+			/*
+			 * The digital codec enables its MCLK in probe, before the
+			 * sound card (and with it the q6afe DAIs) creates the
+			 * Primary MI2S port: create the port here instead of
+			 * failing with -ENODEV, which left the codec unbound and
+			 * the card deferred forever (MSM8952 / shamrock).
+			 */
+			port = q6afe_port_get_from_id(dev, PRIMARY_MI2S_RX);
+			if (IS_ERR(port))
+				return PTR_ERR(port);
+		}
 
 		dcfg.i2s_cfg_minor_version = AFE_API_VERSION_I2S_CONFIG;
 		dcfg.clk_val = freq;
