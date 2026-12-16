@@ -234,11 +234,12 @@ static int qcom_smgr_request_buffering(struct qcom_smgr *smgr,
 		 * A report cannot have 0 samples, therefore report rate cannot
 		 * be higher than sample rate.
 		 *
-		 * Fow now we default to the maximum sample rate and set the
-		 * report rate such that every report contains only 1 sample.
-		 * This gives us the lowest latency.
+		 * Use the rate requested through sampling_frequency, or default
+		 * to the maximum sample rate, and set the report rate such that
+		 * every report contains only 1 sample (lowest latency).
 		 */
-		if (sensor->data_types[0].native_sample_rates)
+		sample_rate = sensor->data_types[0].cur_sample_rate;
+		if (!sample_rate && sensor->data_types[0].native_sample_rates)
 			sample_rate = sensor->data_types[0].native_sample_rates
 					[sensor->data_types[0]
 						 .native_sample_rate_count - 1];
