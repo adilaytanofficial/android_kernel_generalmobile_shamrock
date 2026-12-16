@@ -51,10 +51,13 @@ struct qcom_smgr_sensor {
 	struct qcom_smgr_data_type_item *data_types;
 
 	struct iio_dev *iio_dev;
+	/* IIO device of the secondary data type (ambient light), if any */
+	struct iio_dev *iio_dev_secondary;
 };
 
 struct qcom_smgr_iio_priv {
 	struct qcom_smgr_sensor *sensor;
+	enum qcom_smgr_data_type data_type;
 };
 
 extern const struct iio_buffer_setup_ops qcom_smgr_buffer_ops;

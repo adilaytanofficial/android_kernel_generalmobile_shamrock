@@ -205,8 +205,20 @@ static int qcom_smgr_request_single_sensor_info(struct qcom_smgr *smgr,
 	return 0;
 }
 
+/*
+ * Reuse the sensor ID as report ID to avoid keeping a separate set of IDs.
+ * The secondary data type (e.g. ambient light of a prox/light sensor) gets
+ * its own report with bit 7 set.
+ */
+static u8 qcom_smgr_report_id(const struct qcom_smgr_sensor *sensor,
+			      enum qcom_smgr_data_type dt)
+{
+	return dt == SNS_SMGR_DATA_TYPE_SECONDARY ? (sensor->id | 0x80) : sensor->id;
+}
+
 static int qcom_smgr_request_buffering(struct qcom_smgr *smgr,
 				       struct qcom_smgr_sensor *sensor,
+				       enum qcom_smgr_data_type dt,
 				       bool enable)
 {
 	struct sns_smgr_buffering_req req = {
@@ -214,7 +226,7 @@ static int qcom_smgr_request_buffering(struct qcom_smgr *smgr,
 		 * Reuse sensor ID as a report ID to avoid having to keep track
 		 * of a separate set of IDs
 		 */
-		.report_id = sensor->id,
+		.report_id = qcom_smgr_report_id(sensor, dt),
 		.notify_suspend_valid = false
 	};
 	struct sns_smgr_buffering_resp resp = {};
@@ -238,10 +250,10 @@ static int qcom_smgr_request_buffering(struct qcom_smgr *smgr,
 		 * to the maximum sample rate, and set the report rate such that
 		 * every report contains only 1 sample (lowest latency).
 		 */
-		sample_rate = sensor->data_types[0].cur_sample_rate;
-		if (!sample_rate && sensor->data_types[0].native_sample_rates)
-			sample_rate = sensor->data_types[0].native_sample_rates
-					[sensor->data_types[0]
+		sample_rate = sensor->data_types[dt].cur_sample_rate;
+		if (!sample_rate && sensor->data_types[dt].native_sample_rates)
+			sample_rate = sensor->data_types[dt].native_sample_rates
+					[sensor->data_types[dt]
 						 .native_sample_rate_count - 1];
 
 		/*
@@ -249,14 +261,14 @@ static int qcom_smgr_request_buffering(struct qcom_smgr *smgr,
 		 * supported by the sensor.
 		 */
 		if (sample_rate == 0 ||
-		    sample_rate > sensor->data_types[0].max_sample_rate)
-			sample_rate = sensor->data_types[0].max_sample_rate;
+		    sample_rate > sensor->data_types[dt].max_sample_rate)
+			sample_rate = sensor->data_types[dt].max_sample_rate;
 
 		req.report_rate = sample_rate * SMGR_REPORT_RATE_HZ;
 
 		req.item_len = 1;
 		req.items[0].sensor_id = sensor->id;
-		req.items[0].data_type = SNS_SMGR_DATA_TYPE_PRIMARY;
+		req.items[0].data_type = dt;
 
 		req.items[0].sampling_rate = sample_rate;
 
@@ -300,7 +312,7 @@ static int qcom_smgr_request_buffering(struct qcom_smgr *smgr,
 	}
 
 	/* Keep track of requested sample rate */
-	sensor->data_types[0].cur_sample_rate = sample_rate;
+	sensor->data_types[dt].cur_sample_rate = sample_rate;
 
 	return 0;
 }
@@ -315,16 +327,22 @@ static void qcom_smgr_buffering_report_handler(struct qmi_handle *hdl,
 	struct sns_smgr_buffering_report_ind *ind =
 		(struct sns_smgr_buffering_report_ind *)data;
 	struct qcom_smgr_sensor *sensor;
+	struct iio_dev *iio_dev;
 	u8 i;
 
 	for (i = 0; i < smgr->sensor_count; ++i) {
 		sensor = &smgr->sensors[i];
 
 		/* Find sensor matching report */
-		if (sensor->id != ind->report_id)
+		if (ind->report_id == qcom_smgr_report_id(sensor, SNS_SMGR_DATA_TYPE_PRIMARY))
+			iio_dev = sensor->iio_dev;
+		else if (sensor->data_type_count > SNS_SMGR_DATA_TYPE_SECONDARY &&
+			 ind->report_id == qcom_smgr_report_id(sensor, SNS_SMGR_DATA_TYPE_SECONDARY))
+			iio_dev = sensor->iio_dev_secondary;
+		else
 			continue;
 
-		if (!sensor->iio_dev)
+		if (!iio_dev)
 			/* Corresponding driver was unloaded. Ignore remaining reports. */
 			return;
 
@@ -332,7 +350,7 @@ static void qcom_smgr_buffering_report_handler(struct qmi_handle *hdl,
 		 * Since we are matching report rate with sample rate, we only
 		 * get a single sample in every report.
 		 */
-		iio_push_to_buffers_with_timestamp(sensor->iio_dev,
+		iio_push_to_buffers_with_timestamp(iio_dev,
 						   ind->samples[0].values,
 						   ind->metadata.timestamp);
 
@@ -357,7 +375,7 @@ static int qcom_smgr_sensor_postenable(struct iio_dev *iio_dev)
 	struct qcom_smgr_iio_priv *priv = iio_priv(iio_dev);
 	struct qcom_smgr_sensor *sensor = priv->sensor;
 
-	return qcom_smgr_request_buffering(smgr, sensor, true);
+	return qcom_smgr_request_buffering(smgr, sensor, priv->data_type, true);
 }
 
 static int qcom_smgr_sensor_postdisable(struct iio_dev *iio_dev)
@@ -366,7 +384,7 @@ static int qcom_smgr_sensor_postdisable(struct iio_dev *iio_dev)
 	struct qcom_smgr_iio_priv *priv = iio_priv(iio_dev);
 	struct qcom_smgr_sensor *sensor = priv->sensor;
 
-	return qcom_smgr_request_buffering(smgr, sensor, false);
+	return qcom_smgr_request_buffering(smgr, sensor, priv->data_type, false);
 }
 
 const struct iio_buffer_setup_ops qcom_smgr_buffer_ops = {
@@ -383,7 +401,7 @@ static int qcom_smgr_iio_read_raw(struct iio_dev *iio_dev,
 
 	switch (mask) {
 	case IIO_CHAN_INFO_SAMP_FREQ:
-		*val = priv->sensor->data_types[0].cur_sample_rate;
+		*val = priv->sensor->data_types[priv->data_type].cur_sample_rate;
 		return IIO_VAL_INT;
 	case IIO_CHAN_INFO_SCALE:
 		switch (chan->type) {
@@ -401,7 +419,7 @@ static int qcom_smgr_iio_read_raw(struct iio_dev *iio_dev,
 			 * numerator and denominator, and move the -1 coefficient to the
 			 * denominator. This way we can exactly fit within the lower bound of int.
 			 */
-			*val = priv->sensor->data_types[0].range / 2;
+			*val = priv->sensor->data_types[priv->data_type].range / 2;
 			*val2 = -SMGR_VALUE_DIV / 2 * SMGR_VALUE_DIV;
 			return IIO_VAL_FRACTIONAL;
 		default:
@@ -418,7 +436,7 @@ static int qcom_smgr_iio_read_raw(struct iio_dev *iio_dev,
 		 * Proximity values are inverted and start from the upper bound as explained above.
 		 * No other channel types have an offset.
 		 */
-		*val = priv->sensor->data_types[0].range;
+		*val = priv->sensor->data_types[priv->data_type].range;
 		*val2 = SMGR_VALUE_DIV;
 		return IIO_VAL_FRACTIONAL;
 	}
@@ -434,7 +452,7 @@ static int qcom_smgr_iio_write_raw(struct iio_dev *iio_dev,
 
 	switch (mask) {
 	case IIO_CHAN_INFO_SAMP_FREQ:
-		priv->sensor->data_types[0].cur_sample_rate = val;
+		priv->sensor->data_types[priv->data_type].cur_sample_rate = val;
 
 		/*
 		 * Send new SMGR buffering request with updated rates
@@ -456,7 +474,7 @@ static int qcom_smgr_iio_read_avail(struct iio_dev *iio_dev,
 {
 	struct qcom_smgr_iio_priv *priv = iio_priv(iio_dev);
 	const int samp_freq_vals[3] = {
-		1, 1, priv->sensor->data_types[0].cur_sample_rate
+		1, 1, priv->sensor->data_types[priv->data_type].cur_sample_rate
 	};
 
 	switch (mask) {
