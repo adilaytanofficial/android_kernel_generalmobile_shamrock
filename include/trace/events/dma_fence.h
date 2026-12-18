@@ -21,8 +21,13 @@ DECLARE_EVENT_CLASS(dma_fence,
 	TP_ARGS(fence),
 
 	TP_STRUCT__entry(
-		__string(driver, fence->ops->get_driver_name(fence))
-		__string(timeline, fence->ops->get_timeline_name(fence))
+		/*
+		 * dma_fence_signal_timestamp_locked() may clear fence->ops
+		 * before trace_dma_fence_signaled(); the helpers handle a
+		 * signalled (detached) fence instead of dereferencing NULL.
+		 */
+		__string(driver, (const char __force *)dma_fence_driver_name(fence))
+		__string(timeline, (const char __force *)dma_fence_timeline_name(fence))
 		__field(unsigned int, context)
 		__field(unsigned int, seqno)
 	),
