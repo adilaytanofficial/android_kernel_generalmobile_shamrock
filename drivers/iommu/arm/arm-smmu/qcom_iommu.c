@@ -438,9 +438,16 @@ static int qcom_iommu_map(struct iommu_domain *domain, unsigned long iova,
 	if (!ops)
 		return -ENODEV;
 
+	/*
+	 * Mapping a block over an old (empty) table frees that table and
+	 * invalidates the walk cache from here, so the IOMMU must be
+	 * clocked, just as in unmap:
+	 */
+	pm_runtime_get_sync(qcom_domain->iommu->dev);
 	spin_lock_irqsave(&qcom_domain->pgtbl_lock, flags);
 	ret = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot, GFP_ATOMIC, mapped);
 	spin_unlock_irqrestore(&qcom_domain->pgtbl_lock, flags);
+	pm_runtime_put_sync(qcom_domain->iommu->dev);
 	return ret;
 }
 
