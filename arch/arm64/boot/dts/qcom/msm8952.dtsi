@@ -1996,6 +1996,7 @@
 			clock-names = "iface", "bus";
 
 			qcom,iommu-secure-id = <18>;
+			qcom,large-pages;
 
 			#address-cells = <1>;
 			#size-cells = <1>;
