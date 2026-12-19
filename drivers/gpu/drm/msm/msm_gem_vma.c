@@ -388,8 +388,10 @@ msm_gem_vma_new(struct drm_gpuvm *gpuvm, struct drm_gem_object *obj,
 	if (vm->managed) {
 		BUG_ON(offset != 0);
 		BUG_ON(!obj);  /* NULL mappings not valid for kernel managed VM */
+		/* Let the IOMMU use 2M blocks for big objects: */
 		ret = drm_mm_insert_node_in_range(&vm->mm, &vma->node,
-						obj->size, PAGE_SIZE, 0,
+						obj->size,
+						obj->size >= SZ_2M ? SZ_2M : PAGE_SIZE, 0,
 						range_start, range_end, 0);
 
 		if (ret)
