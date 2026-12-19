@@ -54,6 +54,10 @@ static bool modeset = true;
 MODULE_PARM_DESC(modeset, "Use kernel modesetting [KMS] (1=on (default), 0=disable)");
 module_param(modeset, bool, 0600);
 
+static bool msm_transparent_hugepage = true;
+MODULE_PARM_DESC(transparent_hugepage, "Use transparent hugepages for GEM shmem (default true)");
+module_param_named(transparent_hugepage, msm_transparent_hugepage, bool, 0400);
+
 static bool separate_gpu_kms;
 MODULE_PARM_DESC(separate_gpu_drm, "Use separate DRM device for the GPU (0=single DRM device for both GPU and display (default), 1=two DRM devices)");
 module_param(separate_gpu_kms, bool, 0400);
@@ -121,6 +125,20 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
 	}
 	ddev->dev_private = priv;
 	priv->dev = ddev;
+
+	/*
+	 * Back shmem GEM objects with transparent hugepages when possible.
+	 * Pinning a freshly allocated scanout-sized buffer otherwise costs
+	 * thousands of 4K shmem page allocations in the first submit that
+	 * uses it, which stalls the submitting thread for a frame or more.
+	 */
+	if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) && msm_transparent_hugepage) {
+		ret = drm_gem_huge_mnt_create(ddev, "within_size");
+		if (drm_gem_get_huge_mnt(ddev))
+			DRM_DEV_INFO(dev, "using transparent hugepages for GEM\n");
+		else if (ret)
+			DRM_DEV_INFO(dev, "no transparent hugepages for GEM (%d)\n", ret);
+	}
 
 	INIT_LIST_HEAD(&priv->objects);
 	mutex_init(&priv->obj_lock);
