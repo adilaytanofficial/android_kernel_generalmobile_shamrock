@@ -51,6 +51,7 @@ struct qcom_iommu_dev {
 	void __iomem		*local_base;
 	u32			 sec_id;
 	u8			 max_asid;
+	bool			 large_pages;
 	struct qcom_iommu_ctx	*ctxs[];   /* indexed by asid */
 };
 
@@ -336,6 +337,9 @@ static struct iommu_domain *qcom_iommu_domain_alloc_paging(struct device *dev)
 	mutex_init(&qcom_domain->init_mutex);
 	spin_lock_init(&qcom_domain->pgtbl_lock);
 	qcom_domain->domain.pgsize_bitmap = SZ_4K;
+	if (dev && dev_iommu_priv_get(dev) &&
+	    ((struct qcom_iommu_dev *)dev_iommu_priv_get(dev))->large_pages)
+		qcom_domain->domain.pgsize_bitmap |= SZ_2M;
 
 	return &qcom_domain->domain;
 }
@@ -832,6 +836,9 @@ static int qcom_iommu_device_probe(struct platform_device *pdev)
 		dev_err(dev, "missing qcom,iommu-secure-id property\n");
 		return -ENODEV;
 	}
+
+	qcom_iommu->large_pages = of_property_read_bool(dev->of_node,
+							 "qcom,large-pages");
 
 	if (qcom_iommu_has_secure_context(qcom_iommu)) {
 		ret = qcom_iommu_sec_ptbl_init(dev);
