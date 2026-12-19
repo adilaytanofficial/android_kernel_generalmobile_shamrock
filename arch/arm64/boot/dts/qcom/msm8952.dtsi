@@ -2712,6 +2712,13 @@
 			clock-names = "pll", "aux", "ref";
 			#clock-cells = <0>;
 			#mbox-cells = <1>;
+			/*
+			 * CCI: downstream scales it 200-600 MHz with the CPU clock on
+			 * the shared APC rail. The rail is fixed at the CPU turbo
+			 * voltage here, so run the CCI at its top level (PLL / 2).
+			 */
+			assigned-clocks = <&apcs2>;
+			assigned-clock-rates = <595200000>;
 		};
 
 		a53pll_c0: clock@b116000 {
@@ -2799,6 +2806,15 @@
 			clocks = <&xo_board>;
 			clock-names = "xo";
 			#clock-cells = <0>;
+			operating-points-v2 = <&pll_opp_table_cci>;
+
+			pll_opp_table_cci: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-1190400000 {
+					opp-hz = /bits/ 64 <1190400000>;
+				};
+			};
 		};
 
 		acc0: clock-controller@b088000 {
