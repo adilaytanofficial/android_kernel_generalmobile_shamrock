@@ -15,6 +15,8 @@ int mdp5_pipe_assign(struct drm_atomic_state *s, struct drm_plane *plane,
 	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(priv->kms));
 	struct mdp5_global_state *new_global_state, *old_global_state;
 	struct mdp5_hw_pipe_state *old_state, *new_state;
+	struct drm_plane_state *new_plane_state;
+	bool reuse_released = false;
 	int i, j;
 
 	new_global_state = mdp5_get_global_state(s);
@@ -27,6 +29,9 @@ int mdp5_pipe_assign(struct drm_atomic_state *s, struct drm_plane *plane,
 	old_state = &old_global_state->hwpipe;
 	new_state = &new_global_state->hwpipe;
 
+	new_plane_state = drm_atomic_get_new_plane_state(s, plane);
+
+retry:
 	for (i = 0; i < mdp5_kms->num_hwpipes; i++) {
 		struct mdp5_hw_pipe *cur = mdp5_kms->hwpipes[i];
 
@@ -37,9 +42,29 @@ int mdp5_pipe_assign(struct drm_atomic_state *s, struct drm_plane *plane,
 		 *  (2) hw pipe previously assigned to different CRTC
 		 *      (vblanks might not be aligned)
 		 */
-		if (new_state->hwpipe_to_plane[cur->idx] ||
-				old_state->hwpipe_to_plane[cur->idx])
+		if (new_state->hwpipe_to_plane[cur->idx])
 			continue;
+		if (old_state->hwpipe_to_plane[cur->idx]) {
+			struct drm_plane *old_plane =
+				old_state->hwpipe_to_plane[cur->idx];
+
+			/*
+			 * Second pass: a pipe released by another plane in
+			 * this same update may be taken over when it stays on
+			 * the same CRTC, so vblanks are aligned and its
+			 * registers are re-latched by the same CTL flush.
+			 * SMP blocks are reassigned within one update here
+			 * anyway. Without this, going from one GPU-composed
+			 * plane to all-hardware planes can never succeed on
+			 * SMP chips with exactly as many pipes as planes,
+			 * because the pipe of the previous frame is always
+			 * excluded.
+			 */
+			if (!reuse_released || !old_plane->state ||
+			    !new_plane_state ||
+			    old_plane->state->crtc != new_plane_state->crtc)
+				continue;
+		}
 
 		/* skip if doesn't support some required caps: */
 		if (caps & ~cur->caps)
@@ -83,6 +108,11 @@ int mdp5_pipe_assign(struct drm_atomic_state *s, struct drm_plane *plane,
 			if (!r_hwpipe || r_found)
 				*hwpipe = cur;
 		}
+	}
+
+	if (!(*hwpipe) && !reuse_released && !r_hwpipe) {
+		reuse_released = true;
+		goto retry;
 	}
 
 	if (!(*hwpipe))

@@ -181,6 +181,8 @@ int mdp5_smp_assign(struct mdp5_smp *smp, struct mdp5_smp_state *state,
 	}
 
 	state->assigned |= (1 << pipe);
+	/* a pipe released and re-assigned in one update stays enabled */
+	state->released &= ~(1 << pipe);
 
 	return 0;
 }
