@@ -273,8 +273,25 @@ static int mdp5_plane_atomic_check_with_state(struct drm_crtc_state *crtc_state,
 			const struct msm_format *format =
 				msm_framebuffer_format(state->fb);
 
+			u32 smp_w = state->src_w >> 16;
+
+			/*
+			 * shamrock: on MSM8952 (rev 12) size the SMP allocation
+			 * for the widest line (2048) instead of the current src
+			 * width.  4 SMP pipes x 2 MMBs fill the 8 MMBs exactly,
+			 * so this always fits, and a width change (e.g. scaled
+			 * 654px wallpaper -> 1080px client target) no longer
+			 * changes blkcfg.  Otherwise that forced a hwpipe swap +
+			 * SMP reallocation while scanning out: one INTF underrun
+			 * (blue frame) on lock/unlock and app switches, plus
+			 * -ENOMEM commits when the released MMBs were still
+			 * pending.
+			 */
+			if (mdp5_cfg_get_hw_rev(mdp5_kms->cfg) == 12)
+				smp_w = max_t(u32, smp_w, config->hw->lm.max_width);
+
 			blkcfg = mdp5_smp_calculate(mdp5_kms->smp, format,
-					state->src_w >> 16, false);
+					smp_w, false);
 
 			if (mdp5_state->hwpipe && (mdp5_state->hwpipe->blkcfg != blkcfg))
 				new_hwpipe = true;

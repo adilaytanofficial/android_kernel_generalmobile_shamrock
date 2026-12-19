@@ -47,6 +47,7 @@ struct mdp5_kms {
 
 	/* io/register spaces: */
 	void __iomem *mmio;
+	void __iomem *vbif;	/* shamrock: MDSS VBIF, for QoS remap (may be NULL) */
 
 	struct clk *axi_clk;
 	struct clk *ahb_clk;

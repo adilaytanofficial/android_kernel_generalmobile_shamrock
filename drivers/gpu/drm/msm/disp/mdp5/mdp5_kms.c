@@ -250,6 +250,48 @@ static int mdp5_disable(struct mdp5_kms *mdp5_kms)
 	return 0;
 }
 
+/*
+ * shamrock: MSM8952 (MDP5 rev 12) QoS setup, as the downstream mdss driver
+ * does it from msm8952-mdss.dtsi.  Mainline never writes these, so after the
+ * first MDSS power collapse (screen off) they are at reset values and the
+ * display fetch loses against the GPU on the bus: INTF1 underruns, which show
+ * as a blue flash (INTF_UNDERFLOW_COLOR is 0xff).
+ *  - qcom,mdp-settings: panic/robust LUTs and 0x1e0/0x1e4
+ *  - qcom,mdss-has-panic-ctrl: panic/robust signalling for VIG0, RGB0/1, DMA0
+ *  - qcom,mdss-vbif-qos-rt-setting <2 2 2 2> for the realtime xin ids 0,1,2,5,7
+ * Must run with the MDP clocks on (every runtime resume).
+ */
+static void mdp5_shamrock_qos_init(struct mdp5_kms *mdp5_kms)
+{
+	static const u8 rt_xin[] = { 0, 1, 2, 5, 7 };
+	u32 mask = 0, val = 0;
+	int i;
+
+	if (!mdp5_kms->cfg || mdp5_cfg_get_hw_rev(mdp5_kms->cfg) != 12)
+		return;
+
+	mdp5_write(mdp5_kms, 0x17c, 0x0000ffff);	/* PANIC_LUT0 */
+	mdp5_write(mdp5_kms, 0x180, 0x0000000f);	/* PANIC_LUT1 */
+	mdp5_write(mdp5_kms, 0x184, 0x0000ff00);	/* ROBUST_LUT */
+	mdp5_write(mdp5_kms, 0x1e0, 0x000000e4);
+	mdp5_write(mdp5_kms, 0x1e4, 0x00000000);
+	mdp5_write(mdp5_kms, 0x178, mdp5_read(mdp5_kms, 0x178) |
+		   BIT(0) | BIT(4) | BIT(5) | BIT(8));	/* PANIC_ROBUST_CTRL */
+
+	if (!mdp5_kms->vbif)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(rt_xin); i++) {
+		mask |= 0x3 << (rt_xin[i] * 2);
+		val |= 0x2 << (rt_xin[i] * 2);
+	}
+	for (i = 0; i < 4; i++) {	/* VBIF_QOS_REMAP_00..11 */
+		void __iomem *reg = mdp5_kms->vbif + 0x20 + i * 4;
+
+		writel((readl(reg) & ~mask) | val, reg);
+	}
+}
+
 static int mdp5_enable(struct mdp5_kms *mdp5_kms)
 {
 	DBG("");
@@ -262,6 +304,8 @@ static int mdp5_enable(struct mdp5_kms *mdp5_kms)
 	clk_prepare_enable(mdp5_kms->lut_clk);
 	clk_prepare_enable(mdp5_kms->tbu_clk);
 	clk_prepare_enable(mdp5_kms->tbu_rt_clk);
+
+	mdp5_shamrock_qos_init(mdp5_kms);
 
 	return 0;
 }
@@ -527,6 +571,7 @@ static int mdp5_kms_init(struct drm_device *dev)
 	 * we don't disable):
 	 */
 	pm_runtime_get_sync(&pdev->dev);
+	mdp5_shamrock_qos_init(mdp5_kms);	/* cfg is known only from here on */
 	for (i = 0; i < MDP5_INTF_NUM_MAX; i++) {
 		if (mdp5_cfg_intf_is_virtual(config->hw->intf.connect[i]) ||
 		    !config->hw->intf.base[i])
@@ -837,6 +882,16 @@ static int mdp5_dev_probe(struct platform_device *pdev)
 	mdp5_kms->mmio = msm_ioremap(pdev, "mdp_phys");
 	if (IS_ERR(mdp5_kms->mmio))
 		return PTR_ERR(mdp5_kms->mmio);
+
+	/* shamrock: the VBIF region belongs to the parent MDSS node */
+	if (pdev->dev.parent) {
+		struct resource *res = platform_get_resource_byname(
+			to_platform_device(pdev->dev.parent), IORESOURCE_MEM, "vbif_phys");
+
+		if (res)
+			mdp5_kms->vbif = devm_ioremap(&pdev->dev, res->start,
+						      resource_size(res));
+	}
 
 	/* mandatory clocks: */
 	ret = get_clk(pdev, &mdp5_kms->axi_clk, "bus", true);
