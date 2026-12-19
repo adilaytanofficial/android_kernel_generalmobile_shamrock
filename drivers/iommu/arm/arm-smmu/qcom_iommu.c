@@ -335,7 +335,13 @@ static struct iommu_domain *qcom_iommu_domain_alloc_paging(struct device *dev)
 
 	mutex_init(&qcom_domain->init_mutex);
 	spin_lock_init(&qcom_domain->pgtbl_lock);
-	qcom_domain->domain.pgsize_bitmap = SZ_4K;
+	/*
+	 * The context banks use the ARM 32-bit LPAE stage-1 format, which can
+	 * map 2M blocks as well as 4K pages. Allowing 2M lets large, physically
+	 * contiguous buffers (e.g. GPU render targets backed by huge shmem
+	 * folios) use one TLB entry per 2M instead of one per 4K.
+	 */
+	qcom_domain->domain.pgsize_bitmap = SZ_4K | SZ_2M;
 
 	return &qcom_domain->domain;
 }

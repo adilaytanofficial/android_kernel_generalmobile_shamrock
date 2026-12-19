@@ -47,6 +47,10 @@
 #define MSM_VERSION_PATCHLEVEL	0
 
 bool dumpstate;
+static bool huge_shmem = true;
+MODULE_PARM_DESC(huge_shmem, "Back GEM objects with huge (2M) shmem folios when possible");
+module_param(huge_shmem, bool, 0400);
+
 MODULE_PARM_DESC(dumpstate, "Dump KMS state on errors");
 module_param(dumpstate, bool, 0600);
 
@@ -121,6 +125,19 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
 	}
 	ddev->dev_private = priv;
 	priv->dev = ddev;
+
+	/*
+	 * Back GEM objects with a huge tmpfs mount so that large buffers get
+	 * physically contiguous 2M folios when memory allows; together with
+	 * 2M IOMMU blocks this cuts GPU TLB misses on render targets and
+	 * textures. Allocation falls back to small pages when no huge page
+	 * is available.
+	 */
+	if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) && huge_shmem) {
+		ret = drm_gem_huge_mnt_create(ddev, "within_size");
+		if (ret)
+			DRM_DEV_INFO(dev, "huge tmpfs unavailable (%d), using 4K pages\n", ret);
+	}
 
 	INIT_LIST_HEAD(&priv->objects);
 	mutex_init(&priv->obj_lock);
