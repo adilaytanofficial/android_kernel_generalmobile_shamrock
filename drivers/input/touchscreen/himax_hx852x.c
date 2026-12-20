@@ -22,6 +22,8 @@
 #include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
 
+#include <drm/drm_panel.h>
+
 #define HX852X_COORD_SIZE(fingers)	((fingers) * sizeof(struct hx852x_coord))
 #define HX852X_WIDTH_SIZE(fingers)	ALIGN(fingers, 4)
 #define HX852X_BUF_SIZE(fingers)	(HX852X_COORD_SIZE(fingers) + \
@@ -57,6 +59,16 @@ struct hx852x {
 	unsigned int max_fingers;
 	unsigned int keycount;
 	unsigned int keycodes[HX852X_MAX_KEY_COUNT];
+	struct drm_panel_follower panel_follower;
+	struct work_struct panel_work;
+	struct mutex lock;
+	bool panel_follower_registered;
+	bool powered;
+	bool irq_enabled;
+	bool input_open;
+	bool panel_on;
+	bool reset_pending;
+	bool transitioning;
 };
 
 struct hx852x_config {
@@ -318,10 +330,29 @@ static irqreturn_t hx852x_interrupt(int irq, void *ptr)
 	return IRQ_HANDLED;
 }
 
-static int hx852x_input_open(struct input_dev *dev)
+static void hx852x_irq_enable(struct hx852x *hx)
 {
-	struct hx852x *hx = input_get_drvdata(dev);
+	if (!hx->irq_enabled) {
+		enable_irq(hx->client->irq);
+		hx->irq_enabled = true;
+	}
+}
+
+static void hx852x_irq_disable(struct hx852x *hx)
+{
+	if (hx->irq_enabled) {
+		disable_irq(hx->client->irq);
+		hx->irq_enabled = false;
+	}
+}
+
+/* Must be called with hx->lock held. */
+static int hx852x_chip_power_on(struct hx852x *hx)
+{
 	int error;
+
+	if (hx->powered)
+		return 0;
 
 	error = hx852x_power_on(hx);
 	if (error)
@@ -333,17 +364,184 @@ static int hx852x_input_open(struct input_dev *dev)
 		return error;
 	}
 
-	enable_irq(hx->client->irq);
+	hx->powered = true;
 	return 0;
+}
+
+/* Must be called with hx->lock held. */
+static void hx852x_chip_power_off(struct hx852x *hx)
+{
+	if (!hx->powered)
+		return;
+
+	hx852x_stop(hx);
+	hx852x_power_off(hx);
+	hx->powered = false;
+}
+
+static int hx852x_input_open(struct input_dev *dev)
+{
+	struct hx852x *hx = input_get_drvdata(dev);
+	int error;
+
+	mutex_lock(&hx->lock);
+	hx->input_open = true;
+
+	if (hx->panel_follower_registered) {
+		if (hx->panel_on && hx->powered && !hx->reset_pending &&
+		    !hx->transitioning)
+			hx852x_irq_enable(hx);
+		mutex_unlock(&hx->lock);
+		return 0;
+	}
+
+	error = hx852x_chip_power_on(hx);
+	if (!error)
+		hx852x_irq_enable(hx);
+	mutex_unlock(&hx->lock);
+	return error;
 }
 
 static void hx852x_input_close(struct input_dev *dev)
 {
 	struct hx852x *hx = input_get_drvdata(dev);
 
-	hx852x_stop(hx);
-	disable_irq(hx->client->irq);
-	hx852x_power_off(hx);
+	mutex_lock(&hx->lock);
+	hx->input_open = false;
+	hx852x_irq_disable(hx);
+
+	if (!hx->panel_follower_registered)
+		hx852x_chip_power_off(hx);
+	mutex_unlock(&hx->lock);
+}
+
+static void hx852x_panel_work(struct work_struct *work)
+{
+	struct hx852x *hx = container_of(work, struct hx852x, panel_work);
+	bool powered;
+	int error;
+
+	for (;;) {
+		mutex_lock(&hx->lock);
+
+		if (!hx->panel_on) {
+			if (!hx->powered) {
+				hx852x_irq_disable(hx);
+				hx->transitioning = false;
+				mutex_unlock(&hx->lock);
+				return;
+			}
+
+			hx852x_irq_disable(hx);
+			hx->transitioning = true;
+			mutex_unlock(&hx->lock);
+
+			hx852x_stop(hx);
+			error = hx852x_power_off(hx);
+			if (error)
+				dev_err(&hx->client->dev,
+					"failed to power off: %d\n", error);
+
+			mutex_lock(&hx->lock);
+			hx->powered = false;
+			hx->transitioning = false;
+			mutex_unlock(&hx->lock);
+			continue;
+		}
+
+		if (hx->powered && !hx->reset_pending) {
+			hx->transitioning = false;
+			if (hx->input_open)
+				hx852x_irq_enable(hx);
+			else
+				hx852x_irq_disable(hx);
+			mutex_unlock(&hx->lock);
+			return;
+		}
+
+		/* Power up, or power cycle when the chip was still on. */
+		powered = hx->powered;
+		hx852x_irq_disable(hx);
+		hx->transitioning = true;
+		mutex_unlock(&hx->lock);
+
+		if (powered) {
+			hx852x_stop(hx);
+			hx852x_power_off(hx);
+		}
+		error = hx852x_power_on(hx);
+		if (!error)
+			error = hx852x_start(hx);
+		if (error) {
+			dev_err(&hx->client->dev,
+				"failed to power on: %d\n", error);
+			hx852x_power_off(hx);
+		}
+
+		mutex_lock(&hx->lock);
+		hx->powered = !error;
+		if (!error)
+			hx->reset_pending = false;
+		hx->transitioning = false;
+		mutex_unlock(&hx->lock);
+
+		if (error)
+			return;
+	}
+}
+
+static int hx852x_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct hx852x *hx = container_of(follower, struct hx852x, panel_follower);
+
+	guard(mutex)(&hx->input_dev->mutex);
+
+	mutex_lock(&hx->lock);
+	hx->panel_on = true;
+	hx->reset_pending = true;
+	hx852x_irq_disable(hx);
+	mutex_unlock(&hx->lock);
+
+	schedule_work(&hx->panel_work);
+	return 0;
+}
+
+static int hx852x_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct hx852x *hx = container_of(follower, struct hx852x, panel_follower);
+
+	guard(mutex)(&hx->input_dev->mutex);
+
+	mutex_lock(&hx->lock);
+	hx->panel_on = false;
+	hx->reset_pending = false;
+	hx852x_irq_disable(hx);
+	mutex_unlock(&hx->lock);
+
+	schedule_work(&hx->panel_work);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs hx852x_panel_follower_funcs = {
+	.panel_prepared = hx852x_panel_prepared,
+	.panel_unpreparing = hx852x_panel_unpreparing,
+};
+
+static void hx852x_cancel_panel_work(void *data)
+{
+	struct hx852x *hx = data;
+
+	cancel_work_sync(&hx->panel_work);
+
+	guard(mutex)(&hx->input_dev->mutex);
+	mutex_lock(&hx->lock);
+	hx852x_irq_disable(hx);
+	if (hx->powered) {
+		hx852x_stop(hx);
+		hx852x_power_off(hx);
+	}
+	hx->powered = false;
+	mutex_unlock(&hx->lock);
 }
 
 static int hx852x_parse_properties(struct hx852x *hx)
@@ -406,6 +604,9 @@ static int hx852x_probe(struct i2c_client *client)
 	i2c_set_clientdata(client, hx);
 	input_set_drvdata(hx->input_dev, hx);
 
+	mutex_init(&hx->lock);
+	INIT_WORK(&hx->panel_work, hx852x_panel_work);
+
 	hx->supplies[0].supply = "vcca";
 	hx->supplies[1].supply = "vccd";
 	error = devm_regulator_bulk_get(dev, ARRAY_SIZE(hx->supplies), hx->supplies);
@@ -450,31 +651,53 @@ static int hx852x_probe(struct i2c_client *client)
 	if (error)
 		return dev_err_probe(dev, error, "failed to register input device\n");
 
+	if (drm_is_panel_follower(dev)) {
+		error = devm_add_action_or_reset(dev, hx852x_cancel_panel_work, hx);
+		if (error)
+			return dev_err_probe(dev, error,
+					     "failed to add panel cleanup action\n");
+
+		hx->panel_follower.funcs = &hx852x_panel_follower_funcs;
+		hx->panel_follower_registered = true;
+		error = devm_drm_panel_add_follower(dev, &hx->panel_follower);
+		if (error)
+			return dev_err_probe(dev, error,
+					     "failed to register panel follower\n");
+	}
+
 	return 0;
 }
 
 static int hx852x_suspend(struct device *dev)
 {
 	struct hx852x *hx = dev_get_drvdata(dev);
+	int error = 0;
 
 	guard(mutex)(&hx->input_dev->mutex);
+	if (hx->panel_follower_registered)
+		return 0;
 
+	mutex_lock(&hx->lock);
 	if (input_device_enabled(hx->input_dev))
-		return hx852x_stop(hx);
-
-	return 0;
+		error = hx852x_stop(hx);
+	mutex_unlock(&hx->lock);
+	return error;
 }
 
 static int hx852x_resume(struct device *dev)
 {
 	struct hx852x *hx = dev_get_drvdata(dev);
+	int error = 0;
 
 	guard(mutex)(&hx->input_dev->mutex);
+	if (hx->panel_follower_registered)
+		return 0;
 
+	mutex_lock(&hx->lock);
 	if (input_device_enabled(hx->input_dev))
-		return hx852x_start(hx);
-
-	return 0;
+		error = hx852x_start(hx);
+	mutex_unlock(&hx->lock);
+	return error;
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(hx852x_pm_ops, hx852x_suspend, hx852x_resume);
