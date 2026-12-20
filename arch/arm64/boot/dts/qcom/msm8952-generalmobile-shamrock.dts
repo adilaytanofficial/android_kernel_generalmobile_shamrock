@@ -239,8 +239,8 @@
 		reg = <0x48>;
 		interrupts-extended = <&tlmm 65 IRQ_TYPE_EDGE_FALLING>;
 		reset-gpios = <&tlmm 64 GPIO_ACTIVE_LOW>;
-		avdd-supply = <&touch_avdd_vreg>;
-		vdd-supply = <&pm8950_l6>;
+		vcca-supply = <&touch_avdd_vreg>;
+		vccd-supply = <&pm8950_l6>;
 		pinctrl-0 = <&touchscreen_default>;
 		pinctrl-names = "default";
 		touchscreen-size-x = <1080>;

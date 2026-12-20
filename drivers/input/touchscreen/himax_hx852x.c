@@ -481,6 +481,8 @@ static DEFINE_SIMPLE_DEV_PM_OPS(hx852x_pm_ops, hx852x_suspend, hx852x_resume);
 
 #ifdef CONFIG_OF
 static const struct of_device_id hx852x_of_match[] = {
+	{ .compatible = "himax,hx852x" },
+	{ .compatible = "himax,852x" },
 	{ .compatible = "himax,hx852es" },
 	{ }
 };
