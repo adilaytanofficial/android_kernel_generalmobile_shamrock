@@ -1992,8 +1992,9 @@
 			ranges = <0 0x01f08000 0x10000>;
 
 			clocks = <&gcc GCC_SMMU_CFG_CLK>,
-					 <&gcc GCC_GFX_TCU_CLK>;
-			clock-names = "iface", "bus";
+					 <&gcc GCC_GFX_TCU_CLK>,
+					 <&gcc GCC_GFX_TBU_CLK>;
+			clock-names = "iface", "bus", "tbu";
 
 			qcom,iommu-secure-id = <18>;
 			qcom,large-pages;
