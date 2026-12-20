@@ -10,6 +10,7 @@
 #include <linux/of_irq.h>
 
 #include <drm/drm_debugfs.h>
+#include <drm/drm_panel.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
 #include <drm/drm_vblank.h>
@@ -24,6 +25,14 @@ static int mdp5_hw_init(struct msm_kms *kms)
 	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(kms));
 	struct device *dev = &mdp5_kms->pdev->dev;
 	unsigned long flags;
+
+	/*
+	 * The bootloader display is still scanning out the splash through this
+	 * MDP.  Clearing DISP_INTF_SEL and resetting the CTL now would stop it,
+	 * so leave the hardware untouched until the first real commit.
+	 */
+	if (drm_cont_splash_handoff_requested())
+		return 0;
 
 	pm_runtime_get_sync(dev);
 
@@ -240,6 +249,13 @@ static int mdp5_disable(struct mdp5_kms *mdp5_kms)
 	mdp5_kms->enable_count--;
 	WARN_ON(mdp5_kms->enable_count < 0);
 
+	/*
+	 * Keep the bootloader MDP clocks running until the first atomic commit
+	 * has taken over the display.
+	 */
+	if (mdp5_kms->handoff_hold)
+		return 0;
+
 	clk_disable_unprepare(mdp5_kms->tbu_rt_clk);
 	clk_disable_unprepare(mdp5_kms->tbu_clk);
 	clk_disable_unprepare(mdp5_kms->ahb_clk);
@@ -292,22 +308,53 @@ static void mdp5_shamrock_qos_init(struct mdp5_kms *mdp5_kms)
 	}
 }
 
-static int mdp5_enable(struct mdp5_kms *mdp5_kms)
+static void mdp5_enable_clocks(struct mdp5_kms *mdp5_kms)
 {
-	DBG("");
-
-	mdp5_kms->enable_count++;
-
 	clk_prepare_enable(mdp5_kms->ahb_clk);
 	clk_prepare_enable(mdp5_kms->axi_clk);
 	clk_prepare_enable(mdp5_kms->core_clk);
 	clk_prepare_enable(mdp5_kms->lut_clk);
 	clk_prepare_enable(mdp5_kms->tbu_clk);
 	clk_prepare_enable(mdp5_kms->tbu_rt_clk);
+}
 
+static int mdp5_enable(struct mdp5_kms *mdp5_kms)
+{
+	DBG("");
+
+	mdp5_kms->enable_count++;
+
+	if (mdp5_kms->handoff_hold)
+		return 0;
+
+	mdp5_enable_clocks(mdp5_kms);
 	mdp5_shamrock_qos_init(mdp5_kms);
 
 	return 0;
+}
+
+void mdp5_handoff_takeover(struct mdp5_kms *mdp5_kms)
+{
+	if (!mdp5_kms->handoff_hold)
+		return;
+
+	mdp5_kms->handoff_hold = false;
+	if (mdp5_kms->enable_count < 1)
+		mdp5_kms->enable_count = 1;
+
+	mdp5_enable_clocks(mdp5_kms);
+	mdp5_shamrock_qos_init(mdp5_kms);
+
+	/*
+	 * Drop the runtime-PM reference taken in mdp5_init() to keep the
+	 * bootloader display powered while probing.  The active atomic commit
+	 * and the enabled CRTC now hold their own references.
+	 */
+	pm_runtime_put_sync(&mdp5_kms->pdev->dev);
+	drm_cont_splash_handoff_finish();
+
+	DRM_DEV_INFO(&mdp5_kms->pdev->dev,
+		     "MDP taking over display from bootloader splash\n");
 }
 
 static struct drm_encoder *construct_encoder(struct mdp5_kms *mdp5_kms,
@@ -566,31 +613,45 @@ static int mdp5_kms_init(struct drm_device *dev)
 
 	config = mdp5_cfg_get_config(mdp5_kms->cfg);
 
-	/* make sure things are off before attaching iommu (bootloader could
-	 * have left things on, in which case we'll start getting faults if
-	 * we don't disable):
-	 */
-	pm_runtime_get_sync(&pdev->dev);
-	mdp5_shamrock_qos_init(mdp5_kms);	/* cfg is known only from here on */
-	for (i = 0; i < MDP5_INTF_NUM_MAX; i++) {
-		if (mdp5_cfg_intf_is_virtual(config->hw->intf.connect[i]) ||
-		    !config->hw->intf.base[i])
-			continue;
-		mdp5_write(mdp5_kms, REG_MDP5_INTF_TIMING_ENGINE_EN(i), 0);
+	if (drm_cont_splash_handoff_requested()) {
+		/*
+		 * Keep the bootloader MDP timing engines and clocks alive while
+		 * attaching the IOMMU; msm_iommu identity-maps the splash
+		 * framebuffer so scanout does not fault.
+		 */
+		vm = msm_kms_init_vm(mdp5_kms->dev, pdev->dev.parent);
+		if (IS_ERR(vm)) {
+			ret = PTR_ERR(vm);
+			goto fail;
+		}
+		kms->vm = vm;
+	} else {
+		/* make sure things are off before attaching iommu (bootloader could
+		 * have left things on, in which case we'll start getting faults if
+		 * we don't disable):
+		 */
+		pm_runtime_get_sync(&pdev->dev);
+		mdp5_shamrock_qos_init(mdp5_kms);	/* cfg is known only from here on */
+		for (i = 0; i < MDP5_INTF_NUM_MAX; i++) {
+			if (mdp5_cfg_intf_is_virtual(config->hw->intf.connect[i]) ||
+			    !config->hw->intf.base[i])
+				continue;
+			mdp5_write(mdp5_kms, REG_MDP5_INTF_TIMING_ENGINE_EN(i), 0);
 
-		mdp5_write(mdp5_kms, REG_MDP5_INTF_FRAME_LINE_COUNT_EN(i), 0x3);
+			mdp5_write(mdp5_kms, REG_MDP5_INTF_FRAME_LINE_COUNT_EN(i), 0x3);
+		}
+		mdelay(16);
+
+		vm = msm_kms_init_vm(mdp5_kms->dev, pdev->dev.parent);
+		if (IS_ERR(vm)) {
+			ret = PTR_ERR(vm);
+			goto fail;
+		}
+
+		kms->vm = vm;
+
+		pm_runtime_put_sync(&pdev->dev);
 	}
-	mdelay(16);
-
-	vm = msm_kms_init_vm(mdp5_kms->dev, pdev->dev.parent);
-	if (IS_ERR(vm)) {
-		ret = PTR_ERR(vm);
-		goto fail;
-	}
-
-	kms->vm = vm;
-
-	pm_runtime_put_sync(&pdev->dev);
 
 	ret = modeset_init(mdp5_kms);
 	if (ret) {
@@ -760,6 +821,7 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 	int ret;
 
 	mdp5_kms->dev = dev;
+	mdp5_kms->handoff_hold = drm_cont_splash_handoff_requested();
 
 	drm_atomic_private_obj_init(mdp5_kms->dev, &mdp5_kms->glob_state,
 				    &mdp5_global_state_funcs);
@@ -768,10 +830,19 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 	 * rate first, then figure out hw revision, and then set a
 	 * more optimal rate:
 	 */
-	clk_set_rate(mdp5_kms->core_clk, 200000000);
+	if (!mdp5_kms->handoff_hold)
+		clk_set_rate(mdp5_kms->core_clk, 200000000);
 
 	pm_runtime_enable(&pdev->dev);
 	mdp5_kms->rpm_enabled = true;
+
+	/*
+	 * Keep MDP (and its parent MDSS / GDSC power domain) runtime-active
+	 * while the bootloader splash is on screen, otherwise the hardware
+	 * could be powered down before the first atomic commit takes over.
+	 */
+	if (mdp5_kms->handoff_hold)
+		pm_runtime_get_sync(&pdev->dev);
 
 	read_mdp_hw_revision(mdp5_kms, &major, &minor);
 
@@ -786,7 +857,8 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
 	mdp5_kms->caps = config->hw->mdp.caps;
 
 	/* TODO: compute core clock rate at runtime */
-	clk_set_rate(mdp5_kms->core_clk, config->hw->max_clk);
+	if (!mdp5_kms->handoff_hold)
+		clk_set_rate(mdp5_kms->core_clk, config->hw->max_clk);
 
 	/*
 	 * Some chipsets have a Shared Memory Pool (SMP), while others

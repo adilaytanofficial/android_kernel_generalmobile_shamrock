@@ -24,6 +24,7 @@
 #include <linux/backlight.h>
 #include <linux/err.h>
 #include <linux/export.h>
+#include <linux/init.h>
 #include <linux/module.h>
 #include <linux/of.h>
 
@@ -86,6 +87,44 @@ void drm_panel_add(struct drm_panel *panel)
 	mutex_unlock(&panel_lock);
 }
 EXPORT_SYMBOL(drm_panel_add);
+
+/**
+ * drm_cont_splash_handoff_requested() - check bootloader splash handoff opt-in
+ *
+ * Returns true when the boot command line asks display drivers to keep the
+ * bootloader-initialized panel, DSI PHY and DSI host running for the first
+ * atomic modeset instead of resetting them.  The normal Android boot path uses
+ * this so the lk2nd splash stays on screen until the first boot animation
+ * frame is committed.  Charger mode keeps the normal initialization path.
+ */
+bool drm_cont_splash_handoff_requested(void)
+{
+	static int requested = -1;
+
+	if (requested < 0) {
+		requested = strstr(saved_command_line,
+				   "androidboot.cont_splash_handoff=1") &&
+			    !strstr(saved_command_line, "androidboot.mode=charger");
+	}
+
+	return requested;
+}
+EXPORT_SYMBOL_GPL(drm_cont_splash_handoff_requested);
+
+static bool cont_splash_handoff_finished;
+
+bool drm_cont_splash_handoff_active(void)
+{
+	return drm_cont_splash_handoff_requested() &&
+	       !READ_ONCE(cont_splash_handoff_finished);
+}
+EXPORT_SYMBOL_GPL(drm_cont_splash_handoff_active);
+
+void drm_cont_splash_handoff_finish(void)
+{
+	WRITE_ONCE(cont_splash_handoff_finished, true);
+}
+EXPORT_SYMBOL_GPL(drm_cont_splash_handoff_finish);
 
 /**
  * drm_panel_remove - remove a panel from the global registry

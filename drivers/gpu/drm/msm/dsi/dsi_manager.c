@@ -3,6 +3,8 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  */
 
+#include <drm/drm_panel.h>
+
 #include "drm/drm_bridge_connector.h"
 
 #include "msm_kms.h"
@@ -290,6 +292,31 @@ static void dsi_mgr_bridge_pre_enable(struct drm_bridge *bridge)
 	if (is_bonded_dsi && !IS_MASTER_DSI_LINK(id))
 		return;
 
+	if (msm_dsi->handoff_pending) {
+		msm_dsi->handoff_pending = false;
+
+		ret = msm_dsi_phy_handoff_enable(msm_dsi->phy);
+		if (ret) {
+			dev_err(&msm_dsi->pdev->dev,
+				"DSI handoff PHY enable failed: %d\n", ret);
+			goto normal_power_on;
+		}
+		msm_dsi->phy_enabled = true;
+
+		ret = msm_dsi_host_handoff_on(host, is_bonded_dsi);
+		if (ret) {
+			dev_err(&msm_dsi->pdev->dev,
+				"DSI handoff host enable failed: %d\n", ret);
+			msm_dsi->phy_enabled = false;
+			msm_dsi_phy_disable(msm_dsi->phy);
+			goto normal_power_on;
+		}
+
+		msm_dsi_host_enable_irq(host);
+		return;
+	}
+
+normal_power_on:
 	ret = dsi_mgr_bridge_power_on(bridge);
 	if (ret) {
 		dev_err(&msm_dsi->pdev->dev, "Power on failed: %d\n", ret);
@@ -572,6 +599,7 @@ int msm_dsi_manager_register(struct msm_dsi *msm_dsi)
 	}
 
 	msm_dsim->dsi[id] = msm_dsi;
+	msm_dsi->handoff_pending = drm_cont_splash_handoff_requested();
 
 	ret = dsi_mgr_parse_of(msm_dsi->pdev->dev.of_node, id);
 	if (ret) {

@@ -21,6 +21,7 @@ struct dijing_otm1901a {
 	struct mipi_dsi_device *dsi;
 	struct regulator_bulk_data *supplies;
 	struct gpio_desc *reset_gpio;
+	bool handoff_pending;
 };
 
 static const struct regulator_bulk_data dijing_otm1901a_supplies[] = {
@@ -317,6 +318,12 @@ static int dijing_otm1901a_prepare(struct drm_panel *panel)
 		return ret;
 	}
 
+	if (ctx->handoff_pending) {
+		ctx->handoff_pending = false;
+		dev_info(dev, "keeping bootloader panel state for continuous splash\n");
+		return 0;
+	}
+
 	dijing_otm1901a_reset(ctx);
 
 	ret = dijing_otm1901a_on(ctx);
@@ -427,7 +434,10 @@ static int dijing_otm1901a_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
 	struct dijing_otm1901a *ctx;
+	bool handoff;
 	int ret;
+
+	handoff = drm_cont_splash_handoff_requested();
 
 	ctx = devm_drm_panel_alloc(dev, struct dijing_otm1901a, panel,
 				   &dijing_otm1901a_panel_funcs,
@@ -442,12 +452,19 @@ static int dijing_otm1901a_probe(struct mipi_dsi_device *dsi)
 	if (ret < 0)
 		return ret;
 
-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	/*
+	 * The bootloader has the panel out of reset (line high) and running.
+	 * Driving it low in probe would blank the splash before the first
+	 * Android frame, so keep the normal (high) level in handoff mode.
+	 */
+	ctx->reset_gpio = devm_gpiod_get(dev, "reset",
+					 handoff ? GPIOD_OUT_HIGH : GPIOD_OUT_LOW);
 	if (IS_ERR(ctx->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
 				     "Failed to get reset-gpios\n");
 
 	ctx->dsi = dsi;
+	ctx->handoff_pending = handoff;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
 	dsi->lanes = 4;

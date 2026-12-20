@@ -8,6 +8,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/io.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
@@ -19,6 +20,8 @@
 #include <linux/spinlock.h>
 
 #include <video/mipi_display.h>
+
+#include <drm/drm_panel.h>
 
 #include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_of.h>
@@ -184,6 +187,7 @@ struct msm_dsi_host {
 	bool registered;
 	bool power_on;
 	bool enabled;
+	bool bus_clks_on;
 	int irq;
 };
 
@@ -215,10 +219,15 @@ dsi_get_config(struct msm_dsi_host *msm_host)
 
 	pm_runtime_get_sync(dev);
 
-	ret = clk_prepare_enable(ahb_clk);
-	if (ret) {
-		dev_err_probe(dev, ret, "%s: unable to enable ahb_clk\n", __func__);
-		goto runtime_put;
+	if (!drm_cont_splash_handoff_requested()) {
+		ret = clk_prepare_enable(ahb_clk);
+		if (ret) {
+			dev_err_probe(dev, ret, "%s: unable to enable ahb_clk\n", __func__);
+			goto runtime_put;
+		}
+	} else {
+		/* Bootloader already has the DSI bus clock running. */
+		ret = 0;
 	}
 
 	ret = dsi_get_version(msm_host->ctrl_base, &major, &minor);
@@ -232,7 +241,8 @@ dsi_get_config(struct msm_dsi_host *msm_host)
 	DBG("%s: Version %x:%x\n", __func__, major, minor);
 
 disable_clks:
-	clk_disable_unprepare(ahb_clk);
+	if (!drm_cont_splash_handoff_requested())
+		clk_disable_unprepare(ahb_clk);
 runtime_put:
 	pm_runtime_put_sync(dev);
 exit:
@@ -357,10 +367,15 @@ int msm_dsi_runtime_suspend(struct device *dev)
 	struct mipi_dsi_host *host = msm_dsi->host;
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
-	if (!msm_host->cfg_hnd)
+	if (!msm_host->cfg_hnd || !msm_host->bus_clks_on)
+		return 0;
+
+	/* Keep the bootloader display clocks alive until first modeset. */
+	if (drm_cont_splash_handoff_active())
 		return 0;
 
 	clk_bulk_disable_unprepare(msm_host->num_bus_clks, msm_host->bus_clks);
+	msm_host->bus_clks_on = false;
 
 	return 0;
 }
@@ -371,11 +386,16 @@ int msm_dsi_runtime_resume(struct device *dev)
 	struct msm_dsi *msm_dsi = platform_get_drvdata(pdev);
 	struct mipi_dsi_host *host = msm_dsi->host;
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	int ret;
 
-	if (!msm_host->cfg_hnd)
+	if (!msm_host->cfg_hnd || msm_host->bus_clks_on)
 		return 0;
 
-	return clk_bulk_prepare_enable(msm_host->num_bus_clks, msm_host->bus_clks);
+	ret = clk_bulk_prepare_enable(msm_host->num_bus_clks, msm_host->bus_clks);
+	if (!ret)
+		msm_host->bus_clks_on = true;
+
+	return ret;
 }
 
 int dsi_link_clk_set_rate_6g(struct msm_dsi_host *msm_host)
@@ -2487,6 +2507,7 @@ static void msm_dsi_sfpb_config(struct msm_dsi_host *msm_host, bool enable)
 			SFPB_GPREG_MASTER_PORT_EN(en));
 }
 
+
 int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 			struct msm_dsi_phy_shared_timings *phy_shared_timings,
 			bool is_bonded_dsi, struct msm_dsi_phy *phy)
@@ -2547,6 +2568,76 @@ fail_disable_clk:
 fail_disable_reg:
 	regulator_bulk_disable(msm_host->cfg_hnd->cfg->num_regulators,
 			       msm_host->supplies);
+unlock_ret:
+	mutex_unlock(&msm_host->dev_mutex);
+	return ret;
+}
+
+int msm_dsi_host_handoff_on(struct mipi_dsi_host *host, bool is_bonded_dsi)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	int ret = 0;
+
+	mutex_lock(&msm_host->dev_mutex);
+	if (msm_host->power_on)
+		goto unlock_ret;
+
+	ret = cfg_hnd->ops->calc_clk_rate(msm_host, is_bonded_dsi);
+	if (ret) {
+		pr_err("%s: unable to calc clk rate, %d\n", __func__, ret);
+		goto unlock_ret;
+	}
+
+	msm_host->byte_intf_clk_rate = msm_host->byte_clk_rate;
+
+	msm_dsi_sfpb_config(msm_host, true);
+
+	ret = regulator_bulk_enable(cfg_hnd->cfg->num_regulators,
+				    msm_host->supplies);
+	if (ret) {
+		pr_err("%s: failed to enable vregs, %d\n", __func__, ret);
+		goto unlock_ret;
+	}
+
+	pm_runtime_get_sync(&msm_host->pdev->dev);
+	/*
+	 * Do not call link_clk_set_rate(): that would reprogram the PLL that the
+	 * bootloader is already running.  link_clk_enable() only enables the
+	 * link clocks; the PHY handoff marked the PLL as already on so its
+	 * prepare callback is a no-op.
+	 */
+	ret = cfg_hnd->ops->link_clk_enable(msm_host);
+	if (ret) {
+		pr_err("%s: failed to enable link clocks, %d\n", __func__, ret);
+		goto fail_disable_reg;
+	}
+
+	ret = pinctrl_pm_select_default_state(&msm_host->pdev->dev);
+	if (ret) {
+		pr_err("%s: failed to set pinctrl default state, %d\n",
+		       __func__, ret);
+		goto fail_disable_clk;
+	}
+
+	/*
+	 * Keep the bootloader's DSI host timing/video stream intact.  Only make
+	 * sure the controller is enabled in video mode so DCS commands and the
+	 * normal power-off path work.
+	 */
+	msm_host->power_on = true;
+	msm_dsi_host_enable(host);
+	dev_info(&msm_host->pdev->dev,
+		 "keeping bootloader DSI state for continuous splash\n");
+	mutex_unlock(&msm_host->dev_mutex);
+
+	return 0;
+
+fail_disable_clk:
+	cfg_hnd->ops->link_clk_disable(msm_host);
+	pm_runtime_put(&msm_host->pdev->dev);
+fail_disable_reg:
+	regulator_bulk_disable(cfg_hnd->cfg->num_regulators, msm_host->supplies);
 unlock_ret:
 	mutex_unlock(&msm_host->dev_mutex);
 	return ret;

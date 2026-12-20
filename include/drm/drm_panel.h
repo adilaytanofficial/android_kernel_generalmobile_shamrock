@@ -330,6 +330,10 @@ void drm_panel_put(struct drm_panel *panel);
 void drm_panel_add(struct drm_panel *panel);
 void drm_panel_remove(struct drm_panel *panel);
 
+bool drm_cont_splash_handoff_requested(void);
+bool drm_cont_splash_handoff_active(void);
+void drm_cont_splash_handoff_finish(void);
+
 void drm_panel_prepare(struct drm_panel *panel);
 void drm_panel_unprepare(struct drm_panel *panel);
 

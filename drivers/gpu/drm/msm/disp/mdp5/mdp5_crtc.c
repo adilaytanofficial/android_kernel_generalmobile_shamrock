@@ -544,6 +544,7 @@ static void mdp5_crtc_atomic_enable(struct drm_crtc *crtc,
 		return;
 
 	pm_runtime_get_sync(dev);
+	mdp5_handoff_takeover(mdp5_kms);
 
 	if (mdp5_crtc->lm_cursor_enabled) {
 		/*

@@ -5,8 +5,14 @@
  */
 
 #include <linux/adreno-smmu-priv.h>
+#include <linux/iommu.h>
+#include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/io-pgtable.h>
 #include <linux/kmemleak.h>
+#include <linux/qcom-iommu.h>
+#include <drm/drm_panel.h>
+
 #include "msm_drv.h"
 #include "msm_gpu_trace.h"
 #include "msm_mmu.h"
@@ -720,10 +726,64 @@ static const struct msm_mmu_funcs funcs = {
 		.set_stall = msm_iommu_set_stall,
 };
 
-struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
+/*
+ * The bootloader displays its splash through the MDP with physical addresses.
+ * Once the display IOMMU domain is attached, the MDP fetches go through the
+ * SMMU page tables.  Map the reserved continuous-splash framebuffer at its
+ * physical address so the bootloader scanout keeps working until the first
+ * Linux atomic commit replaces it.
+ */
+static int msm_iommu_map_cont_splash(struct iommu_domain *domain)
+{
+	struct device_node *fb, *mem;
+	struct reserved_mem *rmem;
+	phys_addr_t base;
+	size_t size;
+	int ret;
+
+	fb = of_find_node_by_path("/chosen/framebuffer");
+	if (!fb) {
+		pr_err("msm_iommu: no /chosen/framebuffer node for handoff\n");
+		return -ENOENT;
+	}
+
+	mem = of_parse_phandle(fb, "memory-region", 0);
+	of_node_put(fb);
+	if (!mem) {
+		pr_err("msm_iommu: splash framebuffer has no memory-region\n");
+		return -ENOENT;
+	}
+
+	rmem = of_reserved_mem_lookup(mem);
+	of_node_put(mem);
+	if (!rmem || !rmem->size) {
+		pr_err("msm_iommu: splash reserved memory not found\n");
+		return -ENOENT;
+	}
+
+	base = ALIGN_DOWN(rmem->base, PAGE_SIZE);
+	size = ALIGN(rmem->base + rmem->size, PAGE_SIZE) - base;
+
+	ret = iommu_map(domain, base, base, size,
+			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	if (ret) {
+		pr_err("msm_iommu: failed to identity-map splash fb %pa+%zx: %d\n",
+		       &base, size, ret);
+		return ret;
+	}
+
+	pr_info("msm_iommu: keeping bootloader splash fb %pa+%zx mapped\n",
+		&base, size);
+	return 0;
+}
+
+static struct msm_mmu *msm_iommu_new_internal(struct device *dev,
+					      unsigned long quirks,
+					      bool map_splash)
 {
 	struct iommu_domain *domain;
 	struct msm_iommu *iommu;
+	bool defer_enable = false;
 	int ret;
 
 	if (!device_iommu_mapped(dev))
@@ -746,6 +806,22 @@ struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
 
 	mutex_init(&iommu->init_lock);
 
+	if (map_splash && drm_cont_splash_handoff_requested()) {
+		/*
+		 * Keep the SMMU context bypassed while attaching, populate the
+		 * identity mapping for the bootloader framebuffer, and only
+		 * then enable translation.  qcom-iommu marks the contexts
+		 * bypassed with SCTLR.M = 0 so the active scanout keeps working
+		 * while the page tables are set up.  Other IOMMU drivers fail the
+		 * defer request and use their normal attach path below.
+		 */
+		ret = qcom_iommu_domain_defer_enable(domain, true);
+		if (ret)
+			dev_dbg(dev, "cannot defer IOMMU context enable: %d\n", ret);
+		else
+			defer_enable = true;
+	}
+
 	ret = iommu_attach_device(iommu->domain, dev);
 	if (ret) {
 		iommu_domain_free(domain);
@@ -753,7 +829,29 @@ struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
 		return ERR_PTR(ret);
 	}
 
+	if (defer_enable) {
+		ret = msm_iommu_map_cont_splash(domain);
+		if (ret)
+			pr_err("msm_iommu: failed to map splash fb (%d), enabling translation anyway\n",
+			       ret);
+
+		/*
+		 * Always enable translation after the deferred attach.  If the
+		 * splash mapping failed, still leave the context in its normal
+		 * translating state rather than permanently bypassed.
+		 */
+		ret = qcom_iommu_domain_enable(domain);
+		if (ret)
+			pr_err("msm_iommu: failed to enable translation after splash handoff (%d)\n",
+			       ret);
+	}
+
 	return &iommu->base;
+}
+
+struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
+{
+	return msm_iommu_new_internal(dev, quirks, false);
 }
 
 struct msm_mmu *msm_iommu_disp_new(struct device *dev, unsigned long quirks)
@@ -761,7 +859,7 @@ struct msm_mmu *msm_iommu_disp_new(struct device *dev, unsigned long quirks)
 	struct msm_iommu *iommu;
 	struct msm_mmu *mmu;
 
-	mmu = msm_iommu_new(dev, quirks);
+	mmu = msm_iommu_new_internal(dev, quirks, true);
 	if (IS_ERR(mmu))
 		return mmu;
 
@@ -777,7 +875,7 @@ struct msm_mmu *msm_iommu_gpu_new(struct device *dev, struct msm_gpu *gpu, unsig
 	struct msm_iommu *iommu;
 	struct msm_mmu *mmu;
 
-	mmu = msm_iommu_new(dev, quirks);
+	mmu = msm_iommu_new_internal(dev, quirks, false);
 	if (IS_ERR(mmu))
 		return mmu;
 
