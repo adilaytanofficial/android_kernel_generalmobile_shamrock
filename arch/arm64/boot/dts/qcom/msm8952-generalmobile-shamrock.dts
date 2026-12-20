@@ -241,6 +241,7 @@
 		reset-gpios = <&tlmm 64 GPIO_ACTIVE_LOW>;
 		vcca-supply = <&touch_avdd_vreg>;
 		vccd-supply = <&pm8950_l6>;
+		panel = <&panel_dijing>;
 		pinctrl-0 = <&touchscreen_default>;
 		pinctrl-names = "default";
 		touchscreen-size-x = <1080>;
@@ -287,7 +288,7 @@
 
 	status = "okay";
 
-	panel@0 {
+	panel_dijing: panel@0 {
 		compatible = "dijing,otm1901a";
 		reg = <0>;
 

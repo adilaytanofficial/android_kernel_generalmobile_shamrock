@@ -22,6 +22,8 @@
 #include <linux/regulator/consumer.h>
 #include <linux/unaligned.h>
 
+#include <drm/drm_panel.h>
+
 #define HX852X_COORD_SIZE(fingers)	((fingers) * sizeof(struct hx852x_coord))
 #define HX852X_WIDTH_SIZE(fingers)	ALIGN(fingers, 4)
 #define HX852X_BUF_SIZE(fingers)	(HX852X_COORD_SIZE(fingers) + \
@@ -57,6 +59,10 @@ struct hx852x {
 	unsigned int max_fingers;
 	unsigned int keycount;
 	unsigned int keycodes[HX852X_MAX_KEY_COUNT];
+	struct drm_panel_follower panel_follower;
+	bool panel_follower_registered;
+	bool powered;
+	bool irq_enabled;
 };
 
 struct hx852x_config {
@@ -318,10 +324,28 @@ static irqreturn_t hx852x_interrupt(int irq, void *ptr)
 	return IRQ_HANDLED;
 }
 
-static int hx852x_input_open(struct input_dev *dev)
+static void hx852x_irq_enable(struct hx852x *hx)
 {
-	struct hx852x *hx = input_get_drvdata(dev);
+	if (!hx->irq_enabled) {
+		enable_irq(hx->client->irq);
+		hx->irq_enabled = true;
+	}
+}
+
+static void hx852x_irq_disable(struct hx852x *hx)
+{
+	if (hx->irq_enabled) {
+		disable_irq(hx->client->irq);
+		hx->irq_enabled = false;
+	}
+}
+
+static int hx852x_chip_power_on(struct hx852x *hx)
+{
 	int error;
+
+	if (hx->powered)
+		return 0;
 
 	error = hx852x_power_on(hx);
 	if (error)
@@ -333,7 +357,36 @@ static int hx852x_input_open(struct input_dev *dev)
 		return error;
 	}
 
-	enable_irq(hx->client->irq);
+	hx->powered = true;
+	return 0;
+}
+
+static void hx852x_chip_power_off(struct hx852x *hx)
+{
+	if (!hx->powered)
+		return;
+
+	hx852x_stop(hx);
+	hx852x_power_off(hx);
+	hx->powered = false;
+}
+
+static int hx852x_input_open(struct input_dev *dev)
+{
+	struct hx852x *hx = input_get_drvdata(dev);
+	int error;
+
+	if (hx->panel_follower_registered) {
+		if (hx->powered)
+			hx852x_irq_enable(hx);
+		return 0;
+	}
+
+	error = hx852x_chip_power_on(hx);
+	if (error)
+		return error;
+
+	hx852x_irq_enable(hx);
 	return 0;
 }
 
@@ -341,10 +394,40 @@ static void hx852x_input_close(struct input_dev *dev)
 {
 	struct hx852x *hx = input_get_drvdata(dev);
 
-	hx852x_stop(hx);
-	disable_irq(hx->client->irq);
-	hx852x_power_off(hx);
+	hx852x_irq_disable(hx);
+
+	if (!hx->panel_follower_registered)
+		hx852x_chip_power_off(hx);
 }
+
+static int hx852x_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct hx852x *hx = container_of(follower, struct hx852x, panel_follower);
+	int error;
+
+	error = hx852x_chip_power_on(hx);
+	if (error)
+		return error;
+
+	if (input_device_enabled(hx->input_dev))
+		hx852x_irq_enable(hx);
+
+	return 0;
+}
+
+static int hx852x_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct hx852x *hx = container_of(follower, struct hx852x, panel_follower);
+
+	hx852x_irq_disable(hx);
+	hx852x_chip_power_off(hx);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs hx852x_panel_follower_funcs = {
+	.panel_prepared = hx852x_panel_prepared,
+	.panel_unpreparing = hx852x_panel_unpreparing,
+};
 
 static int hx852x_parse_properties(struct hx852x *hx)
 {
@@ -450,12 +533,24 @@ static int hx852x_probe(struct i2c_client *client)
 	if (error)
 		return dev_err_probe(dev, error, "failed to register input device\n");
 
+	if (drm_is_panel_follower(dev)) {
+		hx->panel_follower.funcs = &hx852x_panel_follower_funcs;
+		error = devm_drm_panel_add_follower(dev, &hx->panel_follower);
+		if (error)
+			return dev_err_probe(dev, error,
+					     "failed to register panel follower\n");
+		hx->panel_follower_registered = true;
+	}
+
 	return 0;
 }
 
 static int hx852x_suspend(struct device *dev)
 {
 	struct hx852x *hx = dev_get_drvdata(dev);
+
+	if (hx->panel_follower_registered)
+		return 0;
 
 	guard(mutex)(&hx->input_dev->mutex);
 
@@ -468,6 +563,9 @@ static int hx852x_suspend(struct device *dev)
 static int hx852x_resume(struct device *dev)
 {
 	struct hx852x *hx = dev_get_drvdata(dev);
+
+	if (hx->panel_follower_registered)
+		return 0;
 
 	guard(mutex)(&hx->input_dev->mutex);
 
