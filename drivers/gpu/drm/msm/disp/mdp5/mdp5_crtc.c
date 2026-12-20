@@ -570,6 +570,19 @@ static void mdp5_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	mdp5_crtc_mode_set_nofb(crtc);
 
+	/*
+	 * The planes and the LM were flushed from atomic_flush, before this
+	 * enable wrote the LM output size and split config (lost if MDSS
+	 * power collapsed while the screen was off).  The encoder only
+	 * flushes the INTF when it starts the timing engine, so the first
+	 * frame scanned out an unconfigured LM and underran (a blue frame on
+	 * every screen on).  Flush everything again now, so it latches at
+	 * the first frame start, as downstream does before enabling the
+	 * timing generator.  Command mode sends its start signal later.
+	 */
+	if (!mdp5_cstate->cmd_mode)
+		mdp5_crtc->flushed_mask |= crtc_flush_all(crtc);
+
 	mdp_irq_register(&mdp5_kms->base, &mdp5_crtc->err);
 
 	if (mdp5_cstate->cmd_mode)
