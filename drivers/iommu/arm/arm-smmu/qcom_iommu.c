@@ -27,6 +27,7 @@
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/qcom-iommu.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 
@@ -71,6 +72,7 @@ struct qcom_iommu_domain {
 	struct iommu_domain	 domain;
 	struct qcom_iommu_dev	*iommu;
 	struct iommu_fwspec	*fwspec;
+	bool			defer_enable;
 };
 
 static struct qcom_iommu_domain *to_qcom_iommu_domain(struct iommu_domain *dom)
@@ -214,6 +216,21 @@ static irqreturn_t qcom_iommu_fault(int irq, void *dev)
 	return IRQ_HANDLED;
 }
 
+static u32 qcom_iommu_ctx_sctlr(struct qcom_iommu_ctx *ctx)
+{
+	u32 reg;
+
+	reg = ARM_SMMU_SCTLR_CFIE | ARM_SMMU_SCTLR_CFRE |
+	      ARM_SMMU_SCTLR_AFE | ARM_SMMU_SCTLR_TRE |
+	      ARM_SMMU_SCTLR_M | ARM_SMMU_SCTLR_S1_ASIDPNE |
+	      ARM_SMMU_SCTLR_CFCFG;
+
+	if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
+		reg |= ARM_SMMU_SCTLR_E;
+
+	return reg;
+}
+
 static int qcom_iommu_init_domain(struct iommu_domain *domain,
 				  struct qcom_iommu_dev *qcom_iommu,
 				  struct device *dev)
@@ -294,15 +311,10 @@ static int qcom_iommu_init_domain(struct iommu_domain *domain,
 				pgtbl_cfg.arm_lpae_s1_cfg.mair >> 32);
 
 		/* SCTLR */
-		reg = ARM_SMMU_SCTLR_CFIE | ARM_SMMU_SCTLR_CFRE |
-		      ARM_SMMU_SCTLR_AFE | ARM_SMMU_SCTLR_TRE |
-		      ARM_SMMU_SCTLR_M | ARM_SMMU_SCTLR_S1_ASIDPNE |
-		      ARM_SMMU_SCTLR_CFCFG;
-
-		if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
-			reg |= ARM_SMMU_SCTLR_E;
-
-		iommu_writel(ctx, ARM_SMMU_CB_SCTLR, reg);
+		if (!qcom_domain->defer_enable) {
+			reg = qcom_iommu_ctx_sctlr(ctx);
+			iommu_writel(ctx, ARM_SMMU_CB_SCTLR, reg);
+		}
 
 		ctx->domain = domain;
 	}
@@ -391,6 +403,66 @@ static int qcom_iommu_attach_dev(struct iommu_domain *domain,
 
 	return 0;
 }
+
+static bool qcom_iommu_domain_is_ours(struct iommu_domain *domain)
+{
+	return domain && domain->owner == &qcom_iommu_ops;
+}
+
+/*
+ * Allow the display driver to attach a paging domain while leaving the context
+ * banks bypassed (SCTLR.M = 0).  This lets it populate the page tables for the
+ * bootloader framebuffer first, so enabling translation afterwards does not
+ * make the still-active bootloader scanout fault.
+ */
+int qcom_iommu_domain_defer_enable(struct iommu_domain *domain, bool defer)
+{
+	struct qcom_iommu_domain *qcom_domain;
+
+	if (!qcom_iommu_domain_is_ours(domain))
+		return -EINVAL;
+
+	qcom_domain = to_qcom_iommu_domain(domain);
+	qcom_domain->defer_enable = defer;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_domain_defer_enable);
+
+int qcom_iommu_domain_enable(struct iommu_domain *domain)
+{
+	struct qcom_iommu_domain *qcom_domain;
+	struct iommu_fwspec *fwspec;
+	unsigned int i;
+
+	if (!qcom_iommu_domain_is_ours(domain))
+		return -EINVAL;
+
+	qcom_domain = to_qcom_iommu_domain(domain);
+	fwspec = qcom_domain->fwspec;
+
+	if (!qcom_domain->iommu || !fwspec)
+		return -EINVAL;
+
+	pm_runtime_get_sync(qcom_domain->iommu->dev);
+
+	qcom_iommu_tlb_inv_context(qcom_domain);
+	for (i = 0; i < fwspec->num_ids; i++) {
+		struct qcom_iommu_ctx *ctx = to_ctx(qcom_domain, fwspec->ids[i]);
+
+		if (ctx->secured_ctx)
+			continue;
+
+		iommu_writel(ctx, ARM_SMMU_CB_SCTLR, qcom_iommu_ctx_sctlr(ctx));
+	}
+	/* Make sure the SCTLR writes are visible before DMA can hit the SMMU. */
+	mb();
+	qcom_domain->defer_enable = false;
+
+	pm_runtime_put_sync(qcom_domain->iommu->dev);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_domain_enable);
 
 static int qcom_iommu_identity_attach(struct iommu_domain *identity_domain,
 				      struct device *dev,
@@ -600,9 +672,26 @@ static int qcom_iommu_of_xlate(struct device *dev,
 	return iommu_fwspec_add_ids(dev, &asid, 1);
 }
 
+static int qcom_iommu_def_domain_type(struct device *dev)
+{
+	/*
+	 * Keep the MDP on the identity domain until the display driver allocates
+	 * and attaches its own paging domain.  The bootloader may still be
+	 * scanning out the splash using physical addresses (continuous splash
+	 * handoff), so enabling translation before the display driver has mapped
+	 * that framebuffer would fault.
+	 */
+	if (of_device_is_compatible(dev->of_node, "qcom,mdp5") ||
+	    of_device_is_compatible(dev->of_node, "qcom,mdss_mdp"))
+		return IOMMU_DOMAIN_IDENTITY;
+
+	return 0;
+}
+
 static const struct iommu_ops qcom_iommu_ops = {
 	.identity_domain = &qcom_iommu_identity_domain,
 	.capable	= qcom_iommu_capable,
+	.def_domain_type = qcom_iommu_def_domain_type,
 	.domain_alloc_paging = qcom_iommu_domain_alloc_paging,
 	.probe_device	= qcom_iommu_probe_device,
 	.device_group	= generic_device_group,

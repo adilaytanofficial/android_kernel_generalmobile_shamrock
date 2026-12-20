@@ -795,6 +795,42 @@ res_en_fail:
 	return ret;
 }
 
+int msm_dsi_phy_handoff_enable(struct msm_dsi_phy *phy)
+{
+	struct device *dev;
+	int ret;
+
+	if (!phy || !phy->cfg->ops.enable)
+		return -EINVAL;
+
+	dev = &phy->pdev->dev;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret) {
+		DRM_DEV_ERROR(dev, "%s: resume failed, %d\n", __func__, ret);
+		return ret;
+	}
+
+	ret = regulator_bulk_enable(phy->cfg->num_regulators, phy->supplies);
+	if (ret) {
+		DRM_DEV_ERROR(dev, "%s: regulator enable failed, %d\n",
+			      __func__, ret);
+		pm_runtime_put(dev);
+		return ret;
+	}
+
+	/*
+	 * The bootloader already enabled and locked the PHY PLL and configured
+	 * the D-PHY for this panel.  Tell the clock framework the PLL is on so
+	 * enabling the DSI link clocks does not reset/reprogram the PLL, while
+	 * still keeping regulator and runtime-PM refcounts balanced for the
+	 * normal power-off path.
+	 */
+	phy->pll_on = true;
+
+	return 0;
+}
+
 void msm_dsi_phy_disable(struct msm_dsi_phy *phy)
 {
 	if (!phy || !phy->cfg->ops.disable)

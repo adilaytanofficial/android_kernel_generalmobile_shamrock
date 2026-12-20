@@ -18,6 +18,8 @@
 
 #include <linux/soc/qcom/ubwc.h>
 
+#include <drm/drm_panel.h>
+
 #include "msm_kms.h"
 
 #include <generated/mdss.xml.h>
@@ -44,6 +46,7 @@ struct msm_mdss {
 	struct icc_path *mdp_path[2];
 	u32 num_mdp_paths;
 	struct icc_path *reg_bus_path;
+	bool clocks_on;
 };
 
 static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
@@ -270,11 +273,15 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 	 * correct OPP has been set in one of the MDPn or DPU drivers, or during initial probe,
 	 * before the RPM(H)PD sync_state is done.
 	 */
+	if (msm_mdss->clocks_on)
+		return 0;
+
 	ret = clk_bulk_prepare_enable(msm_mdss->num_clocks, msm_mdss->clocks);
 	if (ret) {
 		dev_err(msm_mdss->dev, "clock enable failed, ret:%d\n", ret);
 		return ret;
 	}
+	msm_mdss->clocks_on = true;
 
 	/*
 	 * Register access requires MDSS_MDP_CLK, which is not enabled by the
@@ -328,7 +335,11 @@ static int msm_mdss_disable(struct msm_mdss *msm_mdss)
 {
 	int i;
 
+	if (!msm_mdss->clocks_on || drm_cont_splash_handoff_active())
+		return 0;
+
 	clk_bulk_disable_unprepare(msm_mdss->num_clocks, msm_mdss->clocks);
+	msm_mdss->clocks_on = false;
 
 	for (i = 0; i < msm_mdss->num_mdp_paths; i++)
 		icc_set_bw(msm_mdss->mdp_path[i], 0, 0);
@@ -415,9 +426,16 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 	int ret;
 	int irq;
 
-	ret = msm_mdss_reset(&pdev->dev);
-	if (ret)
-		return ERR_PTR(ret);
+	/*
+	 * Do not reset the whole MDSS block when the bootloader splash is
+	 * being handed over: RST_MDSS_BCR also resets the active DSI/PHY
+	 * state that is driving the panel right now.
+	 */
+	if (!drm_cont_splash_handoff_requested()) {
+		ret = msm_mdss_reset(&pdev->dev);
+		if (ret)
+			return ERR_PTR(ret);
+	}
 
 	msm_mdss = devm_kzalloc(&pdev->dev, sizeof(*msm_mdss), GFP_KERNEL);
 	if (!msm_mdss)
