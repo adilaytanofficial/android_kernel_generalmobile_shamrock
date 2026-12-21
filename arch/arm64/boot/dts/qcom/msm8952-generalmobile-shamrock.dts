@@ -8,6 +8,7 @@
 #include "msm8937-qdsp6.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/leds/common.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
 
 / {
 	model = "General Mobile GM 5 Plus (shamrock)";
@@ -908,4 +909,29 @@
 	vddrfa-supply = <&pm8950_l19>;
 	vddpa-supply = <&pm8950_l9>;
 	vdddig-supply = <&pm8950_l5>;
+};
+&soc {
+	venus: video-codec@1d00000 {
+		compatible = "qcom,msm8952-venus";
+		reg = <0x01d00000 0xff000>;
+		clocks = <&gcc GCC_VENUS0_VCODEC0_CLK>,
+			 <&gcc GCC_VENUS0_AHB_CLK>,
+			 <&gcc GCC_VENUS0_AXI_CLK>,
+			 <&gcc GCC_VENUS0_CORE0_VCODEC0_CLK>,
+			 <&gcc GCC_VENUS0_CORE1_VCODEC0_CLK>;
+		clock-names = "core", "iface", "bus",
+			      "vcodec0_core", "vcodec1_core";
+		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&apps_iommu 0x16>;
+		memory-region = <&venus_mem>;
+		power-domains = <&gcc VENUS_GDSC>,
+				<&gcc VENUS_CORE0_GDSC>,
+				<&gcc VENUS_CORE1_GDSC>;
+		power-domain-names = "venus", "vcodec0", "vcodec1";
+	};
+};
+
+&venus_mem {
+	reg = <0x0 0x90000000 0x0 0x500000>;
+	status = "okay";
 };
